@@ -1,5 +1,8 @@
 # AvioWeave MIDI Forge
 
+<img src="icon.svg" width="72" height="72" alt="icon" align="right">
+
+
 Seed-driven, genre-extensible procedural instrumental generator for AvioWeave radio stations —
 ported out of [Kognabo](https://radio.kognabo.com)'s `bworlds` project (an older, unrelated-to-
 AvioWeave game world simulator), where this logic drove in-world ambient music tied to tile
