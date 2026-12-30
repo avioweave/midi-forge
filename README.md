@@ -5,8 +5,6 @@ brought over from Kognabo's existing MIDI generator (not yet located/transplante
 
 Part of the [AvioWeave](https://github.com/avioweave) family.
 
-> **Working codename — not yet confirmed by Lewis.**
-
 ## Status: source not yet located
 Lewis described a complex MIDI generator with random seeds that already exists under Kognabo.
 Checked on Kaylee: `~/dev/kognabo` only has `calliope-run` (a steamboat sim, unrelated), and the
