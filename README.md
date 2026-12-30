@@ -6,8 +6,6 @@ AvioWeave game world simulator), where this logic drove in-world ambient music t
 position. Feeds [Airwaves](https://github.com/avioweave/airwaves)' instrumental beds directly.
 Part of the [AvioWeave](https://github.com/avioweave) family.
 
-> **Working codename — not yet confirmed by Lewis.**
-
 ## Status: ported, tested, genre-extended — pending review
 
 This branch (`extract/bworlds-procedural-music`, not merged to `main`) contains a real port of
