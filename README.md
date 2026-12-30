@@ -37,6 +37,21 @@ const midiBytes = songToMidiBytes(song);
 // write midiBytes to a .mid file, or feed it straight into a playback engine
 ```
 
+## Live demo
+
+**https://avioweave.github.io/midi-forge/**
+
+A real, working demo page — `docs/index.html` + an esbuild bundle of `docs-src/main.ts`
+(`pnpm run build:demo`), both consuming this package's real public API (`generateSong()`,
+`songToMidiBytes()`, and `resolveMotifRoleForSection()` for the timeline — not a dev-only
+shortcut). Pick a seed (or click "random seed") and one of the three genre presets, generate a
+song, and hear it played back through a small oscillator synth written just for this page
+(midi-forge itself ships no audio engine — the demo's synth is demo-only code, not part of the
+npm package). A labeled section timeline shows which of the song's seven sections (Intro/A/A'/
+B/Variation/Return/Outro) restate the lead motif verbatim, transpose it (A'), or only fragment
+it, so the motif/contour engine described below is actually audible and visible, not just
+covered by tests. A "download .mid" button also exercises `songToMidiBytes()` directly.
+
 ## Source and what was ported
 
 Source: `/home/ai/.openclaw/workspace-kaylee-arden/bworlds/apps/web/src/` (read-only reference —

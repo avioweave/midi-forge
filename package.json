@@ -6,9 +6,11 @@
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:demo": "esbuild docs-src/main.ts --bundle --outfile=docs/bundle.js --format=esm --target=es2020 --sourcemap"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
   }
