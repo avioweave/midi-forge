@@ -9,19 +9,22 @@ AvioWeave game world simulator), where this logic drove in-world ambient music t
 position. Feeds [Airwaves](https://github.com/avioweave/airwaves)' instrumental beds directly.
 Part of the [AvioWeave](https://github.com/avioweave) family.
 
-## Status: ported, tested, genre-extended — merged to main
+## Status: ported, tested, genre-extended, melodic engine upgraded — merged to main
 
 Contains a real port of bworlds' procedural MIDI generator, an explicit seed+genre API replacing
-the old tile-world coupling, three example genre presets, a Standard MIDI File exporter, and 33
-passing automated tests. See `avioweave/avioweave#18` for the tracking issue and findings. Three
-open design questions (melodic fidelity, genre roster, playback format — see "Open design
-questions for Lewis" below) are still unresolved and may drive a follow-up pass.
+the old tile-world coupling, three example genre presets, a Standard MIDI File exporter, and 47
+passing automated tests. As of this pass, the lead melody is driven by a real port of bworlds'
+motif/contour engine (`procedural-music-song-motif.ts` + `procedural-music-theme-motif.ts` +
+the two motif design docs) instead of the original simplified contour walk — see "Melodic
+fidelity, round two" below; that resolves design question #1 from the first port. Two open
+design questions remain (genre roster, playback format — see "Open design questions for Lewis"
+below). See `avioweave/avioweave#18` for the tracking issue and findings.
 
 ## Quick start
 
 ```bash
 pnpm install
-pnpm test        # 33 tests across hash/modes/phrase/harmony/percussion/generator/midi-export
+pnpm test        # 47 tests across hash/modes/phrase/harmony/percussion/generator/midi-export/motif
 pnpm typecheck
 ```
 
@@ -52,6 +55,8 @@ here only so nobody mistakes those names for current ownership.
 | `procedural-music-chord-progression.ts` | `src/music/chord-progression.ts` | Algorithm verbatim; `{themeId, clusterX, clusterY}` → `{genreId, seed}`. |
 | `procedural-music-chord-timeline.ts` | `src/music/chord-timeline.ts` | Algorithm verbatim; same parameter swap. |
 | `procedural-music-harmonic-plan.ts` | `src/music/harmonic-plan.ts` | Algorithm verbatim; same parameter swap. |
+| `procedural-music-theme-motif.ts` (`SHARED_MOTIF_PATTERNS` bank + hash pick) | `src/music/motif.ts` | Motif generation ported; tile/context-band adaptation (`adaptMotifForContext`) dropped — see "Melodic fidelity, round two". |
+| `procedural-music-song-motif.ts` (statement/variation/fragment/return placement, chord-aware transposition, prominence dynamics) | `src/music/motif-application.ts` + `src/generator.ts`'s step loop | Musical decisions ported faithfully; mechanical note-splicing pipeline rewritten to fit MIDI Forge's fixed step generator instead of bworlds' note-array mutation — see "Melodic fidelity, round two". |
 | `procedural-music-percussion.ts` (groove mechanics) | `src/music/percussion.ts` | Groove mechanics (hash-driven pattern pick, cadence-aware fills, ghost hit, cymbal swell, chord-change kick reinforcement) kept. Per-*region* pattern sets (forest/town/generic) generalized into per-*groove-density* pattern sets — see "left behind". |
 | `procedural-music-percussion-voices.ts` | `src/music/percussion-voices.ts` | MIDI-relevant fields (id, family, GM note, pitch offset, velocity/duration shaping) kept; Web-Audio-only timbre fields dropped (not needed for a GM export). |
 | `general-midi.ts` | `src/music/general-midi.ts` | Verbatim (the full GM program table + per-role defaults). |
@@ -66,15 +71,15 @@ here only so nobody mistakes those names for current ownership.
   (`procedural-music-location-memory.ts`: "you've been here before, so the tune half-remembers
   itself") and to **NPC motifs** (`procedural-music-npc-motif.ts`: a nearby named townsperson's
   identity seeds a blended motif). Neither concept has *any* meaning for a radio station — there's
-  no "world position" and no "nearby NPC." Porting the file faithfully would have meant porting that
-  coupling too, or silently deleting half of what made it interesting. Instead, `src/generator.ts`
-  reuses the ported harmony/rhythm/phrase pieces (chord progression → timeline → harmonic plan →
-  rhythm grid → cadence, all unchanged algorithms) and layers a much simpler seed-driven melody walk
-  on top (genre step-pattern contour + chord-tone anchor + a light seed-driven embellishment). This
-  is the single biggest fidelity gap in this port — flagged clearly rather than claimed as a full
-  port.
-- **`procedural-music-npc-motif.ts`** — depends on `@kognabo/town-support`'s `TownNpc`/`getTownNpcs`,
-  i.e. actual simulated townspeople. Left behind entirely; no AvioWeave equivalent exists or should.
+  no "world position" and no "nearby NPC." The first pass of this port left the melody as a much
+  simpler seed-driven walk and flagged that as the biggest fidelity gap. **As of this pass, that
+  gap is closed** — see "Melodic fidelity, round two" below for what actually ships now
+  (`src/music/motif.ts` + `src/music/motif-application.ts`, a real port of bworlds'
+  `procedural-music-song-motif.ts` + `procedural-music-theme-motif.ts`). What's still dropped,
+  because it's genuinely tile/NPC-specific with no MIDI Forge equivalent: the town/interior/
+  ruins/cave `adaptMotifForContext` branches, `procedural-music-npc-motif.ts`'s NPC-"recognition"
+  motif blending, and `procedural-music-faction-motif.ts`'s town-faction motifs (all three require
+  a simulated town/NPC/faction that doesn't exist here).
 - **Web Audio synth timbre** (`music-instrument-timbres.ts`, and the timbre-shaping scattered through
   `procedural-music.ts`/`procedural-music-percussion.ts`) — bworlds generated its own oscillator
   patches (waveform, brightness, harmonic ratio, filter cutoff/Q, attack/release) because it played
@@ -92,6 +97,59 @@ here only so nobody mistakes those names for current ownership.
 - **Dynamics/loudness normalization** (`procedural-music-dynamics.ts`, `procedural-music-loudness.ts`)
   — post-processing for the Web Audio sink's mix, not meaningful for a MIDI export (a DAW/soundfont
   handles final loudness).
+
+## Melodic fidelity, round two
+
+Lewis listened to midi-forge's output via midi-player's demo and said it "sounds like a bunch of
+random notes" compared to bworlds' real generator — confirming the exact gap design question #1
+(below) had flagged. This pass replaces the simplified melody walk with a real port of bworlds'
+motif/contour engine:
+
+- **`src/music/motif.ts`** — ported from `procedural-music-theme-motif.ts`'s `SHARED_MOTIF_PATTERNS`
+  bank and hash-driven pick: a short (4-note) scale-degree motif, chosen deterministically from
+  seed + genre, becomes the song's recurring theme. Dropped the tile/context-band adaptation
+  (`adaptMotifForContext`'s town/interior/ruins/cave branches) — no equivalent concept exists here.
+- **`src/music/motif-application.ts`** — ported from `procedural-music-song-motif.ts` (the ~1,000-line
+  engine the two design docs, `docs/procedural-music-motif-prominence.md` and
+  `docs/procedural-music-ending-motif-reuse.md`, describe) and `src/generator.ts`'s main step loop:
+  section **A** states the motif in full; section **A'** states a chord-aware transposed variation
+  (picks whichever non-tonic chord degree is most prominent in the harmonic plan and transposes
+  onto it, same idea as `resolveChordAwareMotifDegrees`); sections **B** and **Variation** each
+  carry a short fragment (first-3 / last-3 notes) of the motif; **Return** and **Outro** both
+  restate the full original motif near the ending, per the "ending motif reuse" doc's point that
+  *both* closing sections should reconnect to the opening theme. A small velocity boost marks
+  motif-stated notes as more prominent than surrounding filler, and filler right after a
+  statement gets a small de-emphasis (the "motif prominence" doc).
+- **`SongSection` grew from 4 ids to 7** (`intro`/`a`/`a-prime`/`b`/`variation`/`return`/`outro`)
+  — this is the structural shape the motif engine actually needs to state, vary, fragment, and
+  return a theme; the old 4-section shape had no room for a variation or return section at all.
+  `generateSong()`'s signature and `songToMidiBytes()` are unchanged, so midi-player's demo keeps
+  working without any changes on its side.
+
+**Judgment call, stated plainly:** this is a faithful port of the *musical* algorithm — what the
+motif is, where it's stated verbatim vs. varied vs. fragmented, the chord-aware transposition
+math, the prominence/de-emphasis dynamics — not a byte-for-byte port of bworlds' *mechanical*
+pipeline. bworlds generated a variable-density note array first and spliced/pruned it in place
+to carve out room for the motif (`stateLeadMotifInFirstASection`'s note-mutation functions).
+MIDI Forge's generator produces one note per fixed rhythm-grid step, so `motif-application.ts`
+instead decides *which scale degree* a lead step should use, inline in the same step loop,
+rather than mutating an already-built note list — the only way to reuse bworlds' core decisions
+without porting a note-splicing pipeline built for a different architecture. Verification: 14 new
+tests (`tests/motif.test.ts`) cover motif determinism, section-role assignment, chord-aware
+transposition math, and — at the full `generateSong()` integration level — that A/Return/Outro
+restate the exact same lead pitches and B/Variation carry real fragments of the motif.
+Rendered actual `.mid` output for three different seed+genre combinations and inspected the note
+data directly (not just test assertions): the lead line in A, Return, and Outro is pitch-for-pitch
+identical where the section is long enough to hold the full 4-note statement, A' lands on a
+clearly different but related pitch center, and B/Variation audibly reuse the opening 3 notes of
+the theme before diverging into filler. **Not independently verified by ear** in this pass — no
+audio playback tool was available in this environment; verification relied on reading back the
+generated MIDI note numbers, velocities, and section boundaries from the rendered bytes. One known
+rough edge: Return and Outro are proportioned at ~7% of total duration each, so on short songs
+(the shortest genre/duration combinations) the full 4-note motif can get cut off by the next
+section boundary before all four notes land — the section-change logic restarts the motif
+correctly rather than playing wrong notes, it just sometimes plays fewer than four before handing
+off. Worth another look if shorter songs' endings sound abrupt.
 
 ## Old vs new API
 
@@ -178,16 +236,20 @@ Adding a fourth genre is adding one object here; nothing else in `src/` needs to
 - `src/midi-export.ts` — a from-scratch Standard MIDI File (type 1) writer, one track per role.
 - `deriveSeed()` in `src/hash/seed.ts` — turns a plain seed into the two-integer pair the ported
   hash function expects.
-- All 33 tests in `tests/` (adapted to the new API, not a transplant of bworlds' test files, since
-  the API shape itself changed).
+- All 47 tests in `tests/` (adapted to the new API, not a transplant of bworlds' test files, since
+  the API shape itself changed — including `tests/motif.test.ts`'s 14 tests for the ported
+  motif/contour engine).
 
 ## Open design questions for Lewis
 
-1. **Melodic fidelity**: is the simplified seed-driven melody walk (contour + chord-tone anchor +
-   light embellishment) an acceptable stand-in for bworlds' full motif/contour engine, or does
-   Airwaves need something closer to the original's melodic memory/development — just re-keyed to
-   "which station, which track slot" instead of "which tile"? This is the one place a from-scratch
-   reimplementation stands in for a real port, and it's the one most likely to need another pass.
+1. **Melodic fidelity**: **resolved as of this pass.** Lewis confirmed by ear that the first
+   port's simplified melody walk was not acceptable ("sounds like a bunch of random notes");
+   the lead melody is now driven by a real port of bworlds' motif/contour engine — see "Melodic
+   fidelity, round two" above for exactly what shipped, what's a faithful algorithmic port vs.
+   an architectural adaptation, and the one known rough edge (short Return/Outro sections can
+   truncate the closing motif statement). Worth a listening pass once a soundfont/synth is
+   available in-session, since this pass's verification was by reading back the generated note
+   data rather than by ear.
 2. **Genre roster**: three presets are a proof of concept, not a commitment — confirm the actual
    station list (and any additional genres) against Airwaves before investing further tuning time.
 3. **Playback format**: this repo stops at raw MIDI bytes. Whether Airwaves wants MIDI directly, a

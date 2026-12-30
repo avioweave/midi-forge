@@ -25,10 +25,17 @@ import { deriveSeed, hash2DWithSeed, registerHashLabel, type MusicSeed } from '.
 import { resolveRootMidiNote, resolveScaleDegreeMidiNote, type ScaleMap, createScaleMap } from './music/scale.ts';
 import { resolvePhraseCadence, resolvePhraseStep, PHRASE_MEASURE_COUNT } from './music/phrase-structure.ts';
 import { resolveRhythmicGridStep } from './music/rhythm-grid.ts';
-import { resolveHarmonicPlanEntryAtStep, type HarmonicPlanTheme } from './music/harmonic-plan.ts';
+import { resolveHarmonicPlan, resolveHarmonicPlanEntryAtStep, type HarmonicPlanTheme } from './music/harmonic-plan.ts';
 import { createPercussionNotes, type PercussionNote } from './music/percussion.ts';
 import { resolveGeneralMidiMetadataForRole, type InstrumentRole } from './music/general-midi.ts';
 import { resolveGenrePreset, modeScaleFor, type GenreId, type GenrePreset } from './genres.ts';
+import { resolveLeadMotif } from './music/motif.ts';
+import {
+  resolveMotifDegreesForSection,
+  resolveMotifTranspositionDegree,
+  resolveSectionIdAtMs,
+  type MotifSongSectionId,
+} from './music/motif-application.ts';
 
 export type Mood = 'bright' | 'mellow' | 'tense';
 
@@ -54,7 +61,16 @@ export type GeneratedNote = {
 };
 
 export type SongSection = {
-  id: 'intro' | 'a' | 'b' | 'outro';
+  /**
+   * Seven sections instead of the old four (intro/a/b/outro) — this is
+   * the structural shape bworlds' motif engine actually needs to state,
+   * vary, fragment, and return a theme across a song (see motif-application.ts
+   * and README "Melodic fidelity, round two"). A' is a chord-aware
+   * transposed variation of A; B and Variation each carry a fragment of
+   * the motif; Return and Outro both restate the full motif per bworlds'
+   * "ending motif reuse" doc.
+   */
+  id: MotifSongSectionId;
   label: string;
   startMs: number;
   durationMs: number;
@@ -116,13 +132,18 @@ function resolveSongDurationMs(preset: GenrePreset, seed: MusicSeed, override?: 
 }
 
 function buildSections(durationMs: number): SongSection[] {
-  // Intro / A / B(repeated) / Outro, proportioned like a radio-length
-  // instrumental: short intro and outro bookending roughly equal A/B halves.
+  // Intro / A / A' / B / Variation / Return / Outro — the section shape
+  // the ported motif engine needs: A states the theme, A' varies it,
+  // B and Variation fragment it, Return and Outro both bring it back
+  // near the ending (see motif-application.ts doc comment).
   const introMs = Math.round(durationMs * 0.08);
-  const outroMs = Math.round(durationMs * 0.08);
-  const bodyMs = durationMs - introMs - outroMs;
-  const aMs = Math.round(bodyMs * 0.5);
-  const bMs = bodyMs - aMs;
+  const outroMs = Math.round(durationMs * 0.07);
+  const returnMs = Math.round(durationMs * 0.07);
+  const bodyMs = durationMs - introMs - outroMs - returnMs;
+  const aMs = Math.round(bodyMs * 0.25);
+  const aPrimeMs = Math.round(bodyMs * 0.25);
+  const bMs = Math.round(bodyMs * 0.25);
+  const variationMs = bodyMs - aMs - aPrimeMs - bMs;
   let cursor = 0;
   const sections: SongSection[] = [];
   const push = (id: SongSection['id'], label: string, length: number) => {
@@ -131,7 +152,10 @@ function buildSections(durationMs: number): SongSection[] {
   };
   push('intro', 'Intro', introMs);
   push('a', 'A', aMs);
+  push('a-prime', "A'", aPrimeMs);
   push('b', 'B', bMs);
+  push('variation', 'Variation', variationMs);
+  push('return', 'Return', returnMs);
   push('outro', 'Outro', outroMs);
   return sections;
 }
@@ -159,12 +183,18 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
     stepPattern: preset.stepPattern,
   };
   const rhythmTheme = { noteDurationMs: 60_000 / preset.tempoBpm, rhythmPattern: preset.rhythmPattern };
+  const sections = buildSections(durationMs);
+  const leadMotif = resolveLeadMotif({ genreId: preset.id, seed });
+  const harmonicPlan = resolveHarmonicPlan(harmonicTheme, seed);
+  const variationTranspositionDegree = resolveMotifTranspositionDegree(harmonicPlan, scale.length);
 
   const notes: GeneratedNote[] = [];
   let elapsedMs = 0;
   let stepIndex = 0;
   let phraseCount = 0;
   let lastPhraseStep = -1;
+  let leadMotifIndexInPhrase = 0;
+  let lastSectionId: MotifSongSectionId | null = null;
 
   while (elapsedMs < durationMs) {
     const rhythmStep = resolveRhythmicGridStep({
@@ -178,6 +208,7 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
     });
     if (phraseStep < lastPhraseStep) {
       phraseCount += 1;
+      leadMotifIndexInPhrase = 0;
     }
     lastPhraseStep = phraseStep;
     const cadence = resolvePhraseCadence({
@@ -187,6 +218,17 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
     const harmonicEntry = resolveHarmonicPlanEntryAtStep(harmonicTheme, stepIndex, seed);
     const role = selectInstrumentRole(stepIndex);
     const startMs = Math.round(elapsedMs);
+    // A song section boundary doesn't line up with the genre's
+    // fixed-length phrase cycle, so entering a new section (not just
+    // wrapping to a new phrase) must also restart the motif statement —
+    // otherwise, e.g., the Outro could start mid-motif instead of at its
+    // first note, breaking the exact restatement Return/Outro are meant
+    // to carry (bworlds' "ending motif reuse" doc).
+    const sectionId = resolveSectionIdAtMs(sections, startMs);
+    if (sectionId !== lastSectionId) {
+      leadMotifIndexInPhrase = 0;
+      lastSectionId = sectionId;
+    }
 
     if (role === 'percussion') {
       const hitCount = createPercussionNotes({
@@ -206,19 +248,47 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
         notes.push(toGeneratedNote(hitNote));
       }
     } else {
+      let isMotifNote = false;
+      let isMotifSectionFiller = false;
+      let motifDegrees: readonly number[] = [];
+      if (role === 'lead') {
+        motifDegrees = resolveMotifDegreesForSection({
+          sectionId,
+          leadMotif,
+          variationTranspositionDegree,
+          scaleLength: scale.length,
+        });
+        if (leadMotifIndexInPhrase < motifDegrees.length) {
+          isMotifNote = true;
+        } else if (motifDegrees.length > 0) {
+          isMotifSectionFiller = true;
+        }
+      }
       const degreeOffset = resolveMelodyDegreeOffset({
         preset,
         role,
         stepIndex,
         harmonicDegreeIndex: harmonicEntry.degreeIndex,
         seed,
+        scaleLength: scale.length,
+        motifDegrees,
+        leadMotifIndexInPhrase,
       });
+      if (role === 'lead' && isMotifNote) {
+        leadMotifIndexInPhrase += 1;
+      }
       const midiNote = clampMidiNote(
         resolveScaleDegreeMidiNote({ scaleMap, degreeIndex: degreeOffset }) +
           roleOctaveShift(role) +
-          resolveOctaveBoost({ role, cadence, seed, stepIndex })
+          resolveOctaveBoost({ role, cadence, seed, stepIndex, isMotifNote })
       );
-      const velocity = resolveVelocity({ role, cadence, volumeMultiplier });
+      const velocity = resolveVelocity({
+        role,
+        cadence,
+        volumeMultiplier,
+        isMotifNote,
+        isMotifSectionFiller,
+      });
       const durationMs2 = Math.round(
         rhythmStep.stepDurationMs * roleDurationRatio(role)
       );
@@ -245,7 +315,7 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
     durationMs,
     rootMidiNote,
     phraseCount: Math.max(1, phraseCount),
-    sections: buildSections(durationMs),
+    sections,
     notes,
   };
 }
@@ -267,6 +337,9 @@ function resolveMelodyDegreeOffset(options: {
   stepIndex: number;
   harmonicDegreeIndex: number;
   seed: MusicSeed;
+  scaleLength: number;
+  motifDegrees: readonly number[];
+  leadMotifIndexInPhrase: number;
 }): number {
   const patternIndex = ((options.stepIndex % options.preset.stepPattern.length) +
     options.preset.stepPattern.length) % options.preset.stepPattern.length;
@@ -281,8 +354,22 @@ function resolveMelodyDegreeOffset(options: {
     return options.harmonicDegreeIndex + 2;
   }
 
-  // Lead: walk the genre contour, nudged toward the active chord tone
-  // and lightly embellished by the seed so repeated phrases vary.
+  // Lead: in motif-bearing sections (A, A', B, Variation, Return, Outro —
+  // see motif-application.ts), the first lead steps of each phrase state
+  // the song's recurring motif (full statement, chord-aware transposed
+  // variation, or a short fragment depending on the section) instead of
+  // the plain contour walk. Everything after that falls back to the
+  // original genre contour + chord-tone anchor + light embellishment.
+  const motifDegree = options.motifDegrees[options.leadMotifIndexInPhrase];
+  if (motifDegree !== undefined) {
+    // Register offset keeps the motif in the same octave band the
+    // contour+chord-tone walk would otherwise land in (harmonicDegreeIndex
+    // + contourDegree typically spans ~0 to 2x the scale length).
+    return motifDegree + options.scaleLength;
+  }
+
+  // Lead filler: walk the genre contour, nudged toward the active chord
+  // tone and lightly embellished by the seed so repeated phrases vary.
   const embellishSignal = hash2DWithSeed(
     EMBELLISH_SEED,
     options.seed.a + options.stepIndex * 11,
@@ -297,8 +384,13 @@ function resolveOctaveBoost(options: {
   cadence: ReturnType<typeof resolvePhraseCadence>;
   seed: MusicSeed;
   stepIndex: number;
+  isMotifNote?: boolean;
 }): number {
-  if (options.role !== 'lead' || options.cadence !== 'question') {
+  if (options.role !== 'lead' || options.cadence !== 'question' || options.isMotifNote) {
+    // Motif-stated notes skip the random octave boost so a restated
+    // theme (A vs Return vs Outro) lands in the exact same register
+    // every time — a theme that randomly jumps an octave on repeat
+    // doesn't read as "the same tune" by ear or in the note data.
     return 0;
   }
   const signal = hash2DWithSeed(
@@ -335,10 +427,20 @@ function resolveVelocity(options: {
   role: InstrumentRole;
   cadence: ReturnType<typeof resolvePhraseCadence>;
   volumeMultiplier: number;
+  isMotifNote?: boolean;
+  isMotifSectionFiller?: boolean;
 }): number {
   const base = options.role === 'lead' ? 100 : options.role === 'bass' ? 92 : 78;
   const cadenceBoost = options.cadence === 'answer' ? 1.08 : options.cadence === 'question' ? 1.02 : 1;
-  return Math.max(1, Math.min(127, Math.round(base * cadenceBoost * options.volumeMultiplier)));
+  // Motif prominence/de-emphasis, ported from bworlds'
+  // MOTIF_PROMINENCE_VELOCITY_BONUS / FILLER_DEEMPHASIS_VELOCITY_PENALTY:
+  // a stated motif note should stand out slightly from the filler around
+  // it so the recurring theme is audible, not just present in the data.
+  const motifBonus = options.isMotifNote ? 8 : options.isMotifSectionFiller ? -4 : 0;
+  return Math.max(
+    1,
+    Math.min(127, Math.round(base * cadenceBoost * options.volumeMultiplier) + motifBonus)
+  );
 }
 
 function resolveProgramNumber(preset: GenrePreset, role: InstrumentRole): number | null {
