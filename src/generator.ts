@@ -1,32 +1,15 @@
 /**
- * Generator core — the new seed + genre + mood/length API.
- *
- * This is the direct replacement for bworlds' tile-driven entry points
- * (`resolveMusicTheme`, `createProceduralMusicSong`,
- * `resolveProceduralMusicSongDurationMs`). See README "Old vs new API"
- * for the full before/after signature comparison and the structural
- * equivalence check.
- *
- * Composition approach: this reuses the ported harmony/rhythm/phrase
- * machinery faithfully (chord progression -> chord timeline ->
- * harmonic plan -> rhythm grid -> phrase cadence, all unchanged
- * algorithms from bworlds). What it does NOT port is bworlds'
- * `procedural-music-harmony.ts` melodic contour/motif engine — a
- * ~58KB file whose "where is the melody allowed to go next" logic was
- * tightly coupled to world-position motif memory
- * (`procedural-music-location-memory.ts`) and NPC motifs
- * (`procedural-music-npc-motif.ts`), neither of which has any meaning
- * outside a tile world. In its place, this generator walks the genre's
- * `stepPattern` (a scale-degree contour, same *shape* of input bworlds'
- * per-region `stepPattern` always was) and layers a small seed-driven
- * embellishment on top. See README "left behind" for the full list.
+ * Seeded instrumental generator. The harmonic plan follows the global
+ * phrase grid. Motif statements follow each section's own lead rhythm,
+ * so a phrase boundary can never interrupt a statement.
  */
 import { deriveSeed, hash2DWithSeed, registerHashLabel, type MusicSeed } from './hash/seed.ts';
 import { resolveRootMidiNote, resolveScaleDegreeMidiNote, type ScaleMap, createScaleMap } from './music/scale.ts';
-import { resolvePhraseCadence, resolvePhraseStep, PHRASE_MEASURE_COUNT } from './music/phrase-structure.ts';
+import { resolvePhraseCadence, resolvePhraseStep, resolvePhraseStepCount } from './music/phrase-structure.ts';
+import { CHORD_TIMELINE_SPAN_STEPS } from './music/chord-timeline.ts';
 import { resolveRhythmicGridStep } from './music/rhythm-grid.ts';
 import { resolveHarmonicPlan, resolveHarmonicPlanEntryAtStep, type HarmonicPlanTheme } from './music/harmonic-plan.ts';
-import { createPercussionNotes, type PercussionNote } from './music/percussion.ts';
+import { createPercussionNotes } from './music/percussion.ts';
 import { resolveGeneralMidiMetadataForRole, type InstrumentRole } from './music/general-midi.ts';
 import { resolveGenrePreset, modeScaleFor, type GenreId, type GenrePreset } from './genres.ts';
 import { resolveLeadMotif } from './music/motif.ts';
@@ -34,6 +17,8 @@ import {
   resolveMotifDegreesForSection,
   resolveMotifTranspositionDegree,
   resolveSectionIdAtMs,
+  resolveMotifRoleForSection,
+  type MotifSectionRole,
   type MotifSongSectionId,
 } from './music/motif-application.ts';
 
@@ -58,6 +43,8 @@ export type GeneratedNote = {
   durationMs: number;
   /** General MIDI program number for this role/genre (null for percussion, which uses channel 10). */
   programNumber: number | null;
+  /** Present only while the lead is actually stating a motif or fragment. */
+  motifRole?: Exclude<MotifSectionRole, 'none'>;
 };
 
 export type SongSection = {
@@ -89,9 +76,8 @@ export type GeneratedSong = {
   notes: readonly GeneratedNote[];
 };
 
-const MOOD_SEED = registerHashLabel('midi-forge-mood-tempo');
+const RHYTHM_SEED = registerHashLabel('midi-forge-lead-rhythm');
 const EMBELLISH_SEED = registerHashLabel('midi-forge-melody-embellish');
-const OCTAVE_BOOST_SEED = registerHashLabel('midi-forge-octave-boost');
 const DURATION_SEED = registerHashLabel('midi-forge-song-duration');
 
 const MOOD_TEMPO_MULTIPLIER: Record<Mood, number> = {
@@ -109,17 +95,9 @@ function roundToNearestThousand(value: number): number {
   return Math.max(1_000, Math.round(value / 1_000) * 1_000);
 }
 
-/** Generic role-selection cycle. Same 8-step pattern bworlds used ( selectInstrumentRole). */
-function selectInstrumentRole(stepIndex: number): InstrumentRole {
-  const phase = ((stepIndex % 8) + 8) % 8;
-  if (phase === 0 || phase === 4) return 'bass';
-  if (phase === 1 || phase === 5) return 'harmony';
-  if (phase === 2 || phase === 6) return 'lead';
-  return 'percussion';
-}
-
 function resolveSongDurationMs(preset: GenrePreset, seed: MusicSeed, override?: number): number {
   if (override !== undefined) {
+    if (!Number.isFinite(override)) throw new RangeError('lengthMs must be finite');
     return roundToNearestThousand(override);
   }
   const signal = hash2DWithSeed(
@@ -131,40 +109,50 @@ function resolveSongDurationMs(preset: GenrePreset, seed: MusicSeed, override?: 
   return roundToNearestThousand(value);
 }
 
-function buildSections(durationMs: number): SongSection[] {
-  // Intro / A / A' / B / Variation / Return / Outro — the section shape
-  // the ported motif engine needs: A states the theme, A' varies it,
-  // B and Variation fragment it, Return and Outro both bring it back
-  // near the ending (see motif-application.ts doc comment).
-  const introMs = Math.round(durationMs * 0.08);
-  const outroMs = Math.round(durationMs * 0.07);
-  const returnMs = Math.round(durationMs * 0.07);
-  const bodyMs = durationMs - introMs - outroMs - returnMs;
-  const aMs = Math.round(bodyMs * 0.25);
-  const aPrimeMs = Math.round(bodyMs * 0.25);
-  const bMs = Math.round(bodyMs * 0.25);
-  const variationMs = bodyMs - aMs - aPrimeMs - bMs;
+// A statement spans two four-step chords. Snap section starts to this
+// grid and reserve a whole statement per section whenever the song fits.
+function buildSections(durationMs: number, statementMs: number): SongSection[] {
+  const layout = [
+    ['intro', 'Intro', 0.08],
+    ['a', 'A', 0.275],
+    ['a-prime', "A'", 0.47],
+    ['b', 'B', 0.665],
+    ['variation', 'Variation', 0.86],
+    ['return', 'Return', 0.93],
+    ['outro', 'Outro', 1],
+  ] as const;
+  const cycles = Math.floor(durationMs / statementMs);
   let cursor = 0;
-  const sections: SongSection[] = [];
-  const push = (id: SongSection['id'], label: string, length: number) => {
-    sections.push({ id, label, startMs: cursor, durationMs: length });
-    cursor += length;
-  };
-  push('intro', 'Intro', introMs);
-  push('a', 'A', aMs);
-  push('a-prime', "A'", aPrimeMs);
-  push('b', 'B', bMs);
-  push('variation', 'Variation', variationMs);
-  push('return', 'Return', returnMs);
-  push('outro', 'Outro', outroMs);
-  return sections;
+  let cycle = 0;
+  return layout.map(([id, label, endFraction], index) => {
+    const startMs = cursor;
+    const remaining = layout.length - index - 1;
+    const target = durationMs * endFraction;
+    if (cycles >= layout.length && remaining > 0) {
+      cycle = Math.min(cycles - remaining, Math.max(cycle + 1, Math.round(target / statementMs)));
+      cursor = Math.round(cycle * statementMs);
+    } else {
+      cursor = Math.round(target);
+    }
+    return { id, label, startMs, durationMs: cursor - startMs };
+  });
 }
 
-/**
- * Generates a full instrumental for the given seed + genre (+ optional
- * mood/length). Deterministic: identical input always returns an
- * identical song (verified in tests/determinism.test.ts).
- */
+/** Keep the genre contour in the lead register and voice downbeats on
+ * the nearest chord tone. The intervening notes move by a step or skip. */
+function answerDegree(
+  target: number, previous: number, root: number, scaleLength: number, downbeat: boolean
+): number {
+  const nearby = previous + Math.max(-2, Math.min(2, target - previous));
+  if (!downbeat) return nearby;
+  const tones = [root, root + 2, root + 4].map(degree =>
+    degree + Math.round((nearby - degree) / scaleLength) * scaleLength
+  );
+  return tones.reduce((best, tone) =>
+    Math.abs(tone - nearby) < Math.abs(best - nearby) ? tone : best
+  );
+}
+
 export function generateSong(options: GenerateOptions): GeneratedSong {
   const seed = deriveSeed(options.seed);
   const preset = resolveGenrePreset(options.genre);
@@ -182,245 +170,137 @@ export function generateSong(options: GenerateOptions): GeneratedSong {
     scale,
     stepPattern: preset.stepPattern,
   };
-  const rhythmTheme = { noteDurationMs: 60_000 / preset.tempoBpm, rhythmPattern: preset.rhythmPattern };
-  const sections = buildSections(durationMs);
+  const rhythmTheme = { noteDurationMs: 60_000 / tempoBpm, rhythmPattern: preset.rhythmPattern };
+  const chordSteps = CHORD_TIMELINE_SPAN_STEPS;
+  const cycleSteps = 2 * chordSteps;
+  const grid = [0];
+  for (let stepIndex = 0; stepIndex < cycleSteps || grid[stepIndex]! < durationMs; stepIndex++) {
+    const step = resolveRhythmicGridStep({ theme: rhythmTheme, stepIndex, tempoMultiplier: 1 });
+    grid.push(grid[stepIndex]! + step.stepDurationMs);
+  }
+  const sections = buildSections(durationMs, grid[cycleSteps]!);
   const leadMotif = resolveLeadMotif({ genreId: preset.id, seed });
   const harmonicPlan = resolveHarmonicPlan(harmonicTheme, seed);
   const variationTranspositionDegree = resolveMotifTranspositionDegree(harmonicPlan, scale.length);
-
+  const leadNotesPerHalfPhrase = resolvePhraseStepCount(preset.stepPattern.length) / chordSteps;
+  const treatments = new Map(sections.map(({ id }) => [id, {
+    role: resolveMotifRoleForSection(id),
+    degrees: resolveMotifDegreesForSection({
+      sectionId: id, leadMotif, variationTranspositionDegree, scaleLength: scale.length,
+    }),
+  }]));
   const notes: GeneratedNote[] = [];
-  let elapsedMs = 0;
-  let stepIndex = 0;
+  let previousDegree = 0;
+  let sectionLeadIndex = 0;
+  let lastSectionId: MotifSongSectionId | undefined;
   let phraseCount = 0;
-  let lastPhraseStep = -1;
-  let leadMotifIndexInPhrase = 0;
-  let lastSectionId: MotifSongSectionId | null = null;
 
-  while (elapsedMs < durationMs) {
-    const rhythmStep = resolveRhythmicGridStep({
-      theme: rhythmTheme,
-      stepIndex,
-      tempoMultiplier,
-    });
-    const phraseStep = resolvePhraseStep({
-      themeStepCount: preset.stepPattern.length,
-      stepIndex,
-    });
-    if (phraseStep < lastPhraseStep) {
-      phraseCount += 1;
-      leadMotifIndexInPhrase = 0;
-    }
-    lastPhraseStep = phraseStep;
-    const cadence = resolvePhraseCadence({
-      themeStepCount: preset.stepPattern.length,
-      stepIndex,
-    });
-    const harmonicEntry = resolveHarmonicPlanEntryAtStep(harmonicTheme, stepIndex, seed);
-    const role = selectInstrumentRole(stepIndex);
-    const startMs = Math.round(elapsedMs);
-    // A song section boundary doesn't line up with the genre's
-    // fixed-length phrase cycle, so entering a new section (not just
-    // wrapping to a new phrase) must also restart the motif statement —
-    // otherwise, e.g., the Outro could start mid-motif instead of at its
-    // first note, breaking the exact restatement Return/Outro are meant
-    // to carry (bworlds' "ending motif reuse" doc).
-    const sectionId = resolveSectionIdAtMs(sections, startMs);
-    if (sectionId !== lastSectionId) {
-      leadMotifIndexInPhrase = 0;
-      lastSectionId = sectionId;
-    }
+  // Each chord has a downbeat and a second lead attack. Reuse the same
+  // seeded two-chord rhythm on every statement, including the returns.
+  const rhythm = [0, 1, 2, 3].map(index =>
+    1 + Math.floor(hash2DWithSeed(RHYTHM_SEED, seed.a + index, seed.b) * (chordSteps - 1))
+  );
+  const pitch = (degreeIndex: number) => resolveScaleDegreeMidiNote({ scaleMap, degreeIndex });
+  const timeAt = (step: number) => Math.min(durationMs, Math.round(grid[step] ?? durationMs));
 
-    if (role === 'percussion') {
-      const hitCount = createPercussionNotes({
-        grooveDensity: preset.grooveDensity,
-        stepIndex,
-        phraseStep,
-        cadence,
-        chordChange: harmonicEntry.startStepIndex === stepIndex,
-        startMs,
-        stepDurationMs: rhythmStep.stepDurationMs,
-        rootMidiNote,
-        baseInstrumentId: `${preset.id}:percussion`,
-        baseVolume: 0.55 * volumeMultiplier,
-        seed,
-      });
-      for (const hitNote of hitCount) {
-        notes.push(toGeneratedNote(hitNote));
-      }
-    } else {
-      let isMotifNote = false;
-      let isMotifSectionFiller = false;
-      let motifDegrees: readonly number[] = [];
-      if (role === 'lead') {
-        motifDegrees = resolveMotifDegreesForSection({
-          sectionId,
-          leadMotif,
-          variationTranspositionDegree,
-          scaleLength: scale.length,
-        });
-        if (leadMotifIndexInPhrase < motifDegrees.length) {
-          isMotifNote = true;
-        } else if (motifDegrees.length > 0) {
-          isMotifSectionFiller = true;
-        }
-      }
-      const degreeOffset = resolveMelodyDegreeOffset({
-        preset,
-        role,
-        stepIndex,
-        harmonicDegreeIndex: harmonicEntry.degreeIndex,
-        seed,
-        scaleLength: scale.length,
-        motifDegrees,
-        leadMotifIndexInPhrase,
-      });
-      if (role === 'lead' && isMotifNote) {
-        leadMotifIndexInPhrase += 1;
-      }
-      const midiNote = clampMidiNote(
-        resolveScaleDegreeMidiNote({ scaleMap, degreeIndex: degreeOffset }) +
-          roleOctaveShift(role) +
-          resolveOctaveBoost({ role, cadence, seed, stepIndex, isMotifNote })
-      );
-      const velocity = resolveVelocity({
-        role,
-        cadence,
-        volumeMultiplier,
-        isMotifNote,
-        isMotifSectionFiller,
-      });
-      const durationMs2 = Math.round(
-        rhythmStep.stepDurationMs * roleDurationRatio(role)
-      );
+  for (let stepIndex = 0; timeAt(stepIndex) < durationMs; stepIndex += chordSteps) {
+    const startMs = timeAt(stepIndex);
+    const boundary = timeAt(stepIndex + chordSteps);
+    // Fold a sub-beat remainder into the last chord instead of ending
+    // with a few milliseconds of a new attack.
+    const endMs = durationMs - boundary < rhythmTheme.noteDurationMs ? durationMs : boundary;
+    const chordMs = endMs - startMs;
+    const position = { themeStepCount: preset.stepPattern.length, stepIndex };
+    const phraseStep = resolvePhraseStep(position);
+    if (phraseStep === 0) phraseCount++;
+    const cadence = resolvePhraseCadence(position);
+    const entry = resolveHarmonicPlanEntryAtStep(harmonicTheme, stepIndex, seed);
+    const finalChord = endMs === durationMs;
+    const root = finalChord ? 0 : entry.degreeIndex;
+
+    // Let the accompaniment sound under the melody. Previously the four
+    // roles took turns, with all drum hits crammed into the last step.
+    for (const role of ['bass', 'harmony'] as const) {
+      const onset = role === 'bass' ? startMs : timeAt(stepIndex + 1);
+      if (endMs - onset < 60) continue; // Skip a sliver of harmony at the cutoff.
       notes.push({
         role,
-        midiNote,
-        velocity,
-        startMs,
-        durationMs: Math.max(60, durationMs2),
+        midiNote: clampMidiNote(role === 'bass' ? pitch(root) - 24 : pitch(root + 2) - 12),
+        velocity: resolveVelocity({ role, cadence, volumeMultiplier }),
+        startMs: onset,
+        durationMs: Math.max(1, Math.round((endMs - onset) * (finalChord ? 1 : 0.8))),
         programNumber: resolveProgramNumber(preset, role),
       });
     }
 
-    elapsedMs += rhythmStep.stepDurationMs;
-    stepIndex += 1;
+    if (!finalChord) {
+      const hits = createPercussionNotes({
+        grooveDensity: preset.grooveDensity, stepIndex, phraseStep, cadence,
+        chordChange: phraseStep === 0 || harmonicPlan[phraseStep / chordSteps - 1]?.degreeIndex !== root,
+        startMs, stepDurationMs: chordMs, rootMidiNote,
+        baseInstrumentId: `${preset.id}:percussion`, baseVolume: 0.55 * volumeMultiplier, seed,
+      });
+      for (const hit of hits) {
+        notes.push({
+          role: 'percussion', midiNote: hit.midiNote, velocity: hit.velocity,
+          startMs: hit.startMs, durationMs: Math.min(hit.durationMs, endMs - hit.startMs),
+          programNumber: null,
+        });
+      }
+    }
+
+    // Use a partial final cycle as a cadence rather than cutting a
+    // fresh statement off after one or two notes.
+    const cycleEnd = grid[stepIndex - stepIndex % cycleSteps + cycleSteps];
+    const completeCycle = cycleEnd !== undefined && Math.round(cycleEnd) <= durationMs;
+    const section = resolveSectionIdAtMs(sections, startMs);
+    const rhythmIndex = section !== lastSectionId ? 0 : Math.floor(sectionLeadIndex / 2) % rhythm.length;
+    const second = stepIndex + rhythm[rhythmIndex]!;
+    for (const step of [stepIndex, second]) {
+      const onset = timeAt(step);
+      if (onset >= endMs) continue;
+      const sectionId = resolveSectionIdAtMs(sections, onset);
+      if (sectionId !== lastSectionId) {
+        lastSectionId = sectionId;
+        sectionLeadIndex = 0;
+      }
+      const { role, degrees } = treatments.get(sectionId)!;
+      // Two statements per phrase, measured from the section's first
+      // lead attack rather than the global harmonic phrase boundary.
+      const index = sectionLeadIndex % leadNotesPerHalfPhrase;
+      const motifDegree = completeCycle ? degrees[index] : undefined;
+      const downbeat = step === stepIndex;
+      const contour = preset.stepPattern[sectionLeadIndex % preset.stepPattern.length]!;
+      const signal = hash2DWithSeed(EMBELLISH_SEED, seed.a + step * 11, seed.b - step * 7);
+      const target = contour + (signal > 0.82 ? 1 : signal < 0.12 ? -1 : 0);
+      const degree = motifDegree ?? (finalChord ? 0 :
+        answerDegree(target, previousDegree, root, scale.length, downbeat));
+      previousDegree = degree;
+      sectionLeadIndex++;
+      const resolveEnding = finalChord && motifDegree === undefined;
+      const next = downbeat && !resolveEnding ? timeAt(second) : endMs;
+      notes.push({
+        role: 'lead',
+        midiNote: clampMidiNote(pitch(degree) + 12),
+        velocity: resolveVelocity({
+          role: 'lead', cadence, volumeMultiplier, isMotifNote: motifDegree !== undefined,
+          isMotifSectionFiller: role !== 'none' && motifDegree === undefined,
+        }),
+        startMs: onset,
+        durationMs: Math.max(1, Math.round((next - onset) * 0.85)),
+        programNumber: resolveProgramNumber(preset, 'lead'),
+        ...(motifDegree !== undefined && role !== 'none' ? { motifRole: role } : {}),
+      });
+      if (resolveEnding) break;
+    }
+    if (finalChord) break;
   }
 
+  notes.sort((a, b) => a.startMs - b.startMs);
   return {
-    seed,
-    seedInput: options.seed,
-    genre: options.genre,
-    mood,
-    tempoBpm,
-    durationMs,
-    rootMidiNote,
-    phraseCount: Math.max(1, phraseCount),
-    sections,
-    notes,
+    seed, seedInput: options.seed, genre: options.genre, mood, tempoBpm,
+    durationMs, rootMidiNote, phraseCount, sections, notes,
   };
-}
-
-function toGeneratedNote(perc: PercussionNote): GeneratedNote {
-  return {
-    role: 'percussion',
-    midiNote: perc.midiNote,
-    velocity: perc.velocity,
-    startMs: perc.startMs,
-    durationMs: perc.durationMs,
-    programNumber: null,
-  };
-}
-
-function resolveMelodyDegreeOffset(options: {
-  preset: GenrePreset;
-  role: InstrumentRole;
-  stepIndex: number;
-  harmonicDegreeIndex: number;
-  seed: MusicSeed;
-  scaleLength: number;
-  motifDegrees: readonly number[];
-  leadMotifIndexInPhrase: number;
-}): number {
-  const patternIndex = ((options.stepIndex % options.preset.stepPattern.length) +
-    options.preset.stepPattern.length) % options.preset.stepPattern.length;
-  const contourDegree = options.preset.stepPattern[patternIndex] ?? 0;
-
-  if (options.role === 'bass') {
-    // Bass anchors to the chord's harmonic root degree, dropped an octave.
-    return options.harmonicDegreeIndex - 7;
-  }
-  if (options.role === 'harmony') {
-    // Harmony states the chord root a third above (a simple triadic voicing).
-    return options.harmonicDegreeIndex + 2;
-  }
-
-  // Lead: in motif-bearing sections (A, A', B, Variation, Return, Outro —
-  // see motif-application.ts), the first lead steps of each phrase state
-  // the song's recurring motif (full statement, chord-aware transposed
-  // variation, or a short fragment depending on the section) instead of
-  // the plain contour walk. Everything after that falls back to the
-  // original genre contour + chord-tone anchor + light embellishment.
-  const motifDegree = options.motifDegrees[options.leadMotifIndexInPhrase];
-  if (motifDegree !== undefined) {
-    // Register offset keeps the motif in the same octave band the
-    // contour+chord-tone walk would otherwise land in (harmonicDegreeIndex
-    // + contourDegree typically spans ~0 to 2x the scale length).
-    return motifDegree + options.scaleLength;
-  }
-
-  // Lead filler: walk the genre contour, nudged toward the active chord
-  // tone and lightly embellished by the seed so repeated phrases vary.
-  const embellishSignal = hash2DWithSeed(
-    EMBELLISH_SEED,
-    options.seed.a + options.stepIndex * 11,
-    options.seed.b - options.stepIndex * 7
-  );
-  const embellishment = embellishSignal > 0.82 ? 1 : embellishSignal < 0.12 ? -1 : 0;
-  return contourDegree + options.harmonicDegreeIndex + embellishment;
-}
-
-function resolveOctaveBoost(options: {
-  role: InstrumentRole;
-  cadence: ReturnType<typeof resolvePhraseCadence>;
-  seed: MusicSeed;
-  stepIndex: number;
-  isMotifNote?: boolean;
-}): number {
-  if (options.role !== 'lead' || options.cadence !== 'question' || options.isMotifNote) {
-    // Motif-stated notes skip the random octave boost so a restated
-    // theme (A vs Return vs Outro) lands in the exact same register
-    // every time — a theme that randomly jumps an octave on repeat
-    // doesn't read as "the same tune" by ear or in the note data.
-    return 0;
-  }
-  const signal = hash2DWithSeed(
-    OCTAVE_BOOST_SEED,
-    options.seed.a + options.stepIndex,
-    options.seed.b
-  );
-  return signal > 0.92 ? 12 : 0;
-}
-
-function roleOctaveShift(role: InstrumentRole): number {
-  switch (role) {
-    case 'bass':
-      return -12;
-    case 'harmony':
-      return -12;
-    default:
-      return 0;
-  }
-}
-
-function roleDurationRatio(role: InstrumentRole): number {
-  switch (role) {
-    case 'bass':
-      return 1.08;
-    case 'harmony':
-      return 1.18;
-    default:
-      return 0.92;
-  }
 }
 
 function resolveVelocity(options: {

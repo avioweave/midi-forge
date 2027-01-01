@@ -34,6 +34,7 @@ export function resolveChordTimeline(options: {
     normalizedThemeStepCount,
     options.seed.a,
     options.seed.b,
+    options.preferredProfileIds?.join(',') ?? '*',
   ].join(':');
   const cached = chordTimelineCache.get(cacheKey);
   if (cached) {

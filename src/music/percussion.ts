@@ -209,12 +209,13 @@ function addGhostHit(
   options: { cadence: PhraseCadence; seed: MusicSeed; stepIndex: number; phraseStep: number }
 ): readonly PercussionHit[] {
   if (options.cadence !== 'neutral') return pattern;
-  if (options.stepIndex % 4 !== 3 || options.phraseStep % 8 !== 5) return pattern;
+  if (options.phraseStep % 8 !== 4) return pattern;
   const signal = hash2DWithSeed(
     GHOST_NOTE_SEED,
     options.seed.a + options.stepIndex * 19,
     options.seed.b + options.phraseStep * 29
   );
+  if (signal < 0.5) return pattern;
   return [...pattern, hit('texture', -7, signal > 0.74 ? 0.88 : 0.12, 0.08, 1.2, { ghost: true })].sort(
     (left, right) => left.offsetRatio - right.offsetRatio
   );
@@ -224,7 +225,7 @@ function addCymbalSwell(
   pattern: readonly PercussionHit[],
   options: { cadence: PhraseCadence; phraseStep: number }
 ): readonly PercussionHit[] {
-  if (options.cadence !== 'question' || options.phraseStep % 8 !== 7) return pattern;
+  if (options.cadence !== 'question' || options.phraseStep % 8 !== 4) return pattern;
   return [...pattern, hit('accent', 5, 0.88, 0.28, 0.92, { cymbalSwell: true })].sort(
     (left, right) => left.offsetRatio - right.offsetRatio
   );

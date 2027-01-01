@@ -2,12 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { generateSong } from '../src/generator.ts';
 import { resolveLeadMotif, LEAD_MOTIF_PATTERNS } from '../src/music/motif.ts';
 import {
-  mod,
   resolveMotifDegreesForSection,
   resolveMotifRoleForSection,
   resolveMotifTranspositionDegree,
   resolveSectionIdAtMs,
 } from '../src/music/motif-application.ts';
+import { listGenreIds, modeScaleFor, resolveGenrePreset } from '../src/genres.ts';
+import { getScaleDegreeSemitones } from '../src/music/scale.ts';
 import { deriveSeed } from '../src/hash/seed.ts';
 
 describe('motif generation', () => {
@@ -31,7 +32,7 @@ describe('motif generation', () => {
     const unique = new Set(motifs.map((motif) => motif.join(',')));
     // Not every genre needs a distinct motif, but they shouldn't all
     // collapse to a single shape by construction.
-    expect(unique.size).toBeGreaterThanOrEqual(1);
+    expect(unique.size).toBeGreaterThan(1);
     expect(motifs.every((motif) => motif.length === 4)).toBe(true);
   });
 });
@@ -69,10 +70,10 @@ describe('motif-application section roles', () => {
       variationTranspositionDegree: 3,
       scaleLength: 7,
     });
-    expect(variation).toEqual([3, 5, 0, 5]); // (4+3) mod 7 = 0
+    expect(variation).toEqual([3, 5, 7, 5]); // Cross into the next octave.
     // Same interval pattern (contour shape) as the original motif.
     const intervalsOf = (seq: readonly number[]) =>
-      seq.slice(1).map((value, index) => mod(value - seq[index]!, 7));
+      seq.slice(1).map((value, index) => value - seq[index]!);
     expect(intervalsOf(variation)).toEqual(intervalsOf(leadMotif));
   });
 
@@ -176,11 +177,6 @@ describe('generated song motif reuse (integration)', () => {
     const aPrime = leadDegreeSequenceInSection(song, 'a-prime', 4);
 
     expect(aPrime).toHaveLength(4);
-    // It's a *variation*: a different, chord-aware pitch center than A
-    // (diatonic transposition near a scale boundary can legitimately flip
-    // an interval's direction, so this checks "different but motif-shaped
-    // length", not an exact interval/direction match — see motif-application.test.ts
-    // for the precise degree-space transposition math).
     expect(aPrime).not.toEqual(a);
     expect(aPrime[0]).not.toBe(a[0]);
   });
@@ -205,5 +201,74 @@ describe('generated song motif reuse (integration)', () => {
     const fillerVelocities = leadNotesInA.slice(4, 8).map((note) => note.velocity);
     const average = (values: number[]) => values.reduce((total, value) => total + value, 0) / values.length;
     expect(average(motifVelocities)).toBeGreaterThan(average(fillerVelocities));
+  });
+});
+
+describe.each(listGenreIds())('%s musical structure', genre => {
+  it('plays complete statements across phrase boundaries and marks only their notes', () => {
+    const preset = resolveGenrePreset(genre);
+    const scale = modeScaleFor(preset);
+    for (const seed of ['midi-forge-demo', 'audit-1', 'audit-9', 42]) {
+      for (const mood of ['bright', 'mellow', 'tense'] as const) {
+        const song = generateSong({ genre, seed, mood });
+        const lead = song.notes.filter(n => n.role === 'lead');
+        const groups = song.sections.map(s =>
+          lead.filter(n => n.startMs >= s.startMs && n.startMs < s.startMs + s.durationMs)
+        );
+        const pitches = (section: number, count = 4) =>
+          groups[section]!.slice(0, count).map(n => n.midiNote);
+        const motif = resolveLeadMotif({ genreId: genre, seed: song.seed });
+        const expected = motif.map(d => song.rootMidiNote + 12 + getScaleDegreeSemitones(scale, d));
+        expect(pitches(1)).toEqual(expected);
+        expect(pitches(5)).toEqual(expected);
+        expect(pitches(6)).toEqual(expected);
+        const variation = pitches(2);
+        const direction = (notes: number[]) => notes.slice(1).map((n, i) => Math.sign(n - notes[i]!));
+        expect(variation[0]).not.toBe(expected[0]);
+        expect(direction(variation)).toEqual(direction(expected));
+        expect(pitches(3, 3)).toEqual(expected.slice(0, 3));
+        expect(pitches(4, 3)).toEqual(variation.slice(1));
+        expect(groups[0]!.some(n => n.motifRole)).toBe(false);
+        for (const [i, section] of song.sections.entries()) {
+          if (!i) continue;
+          const size = i === 3 || i === 4 ? 3 : 4;
+          const group = groups[i]!;
+          expect(group[0]!.startMs).toBe(section.startMs);
+          const marked = group.filter(n => n.motifRole);
+          expect(marked.length).toBeGreaterThanOrEqual(size);
+          expect(marked.length % size).toBe(0);
+          expect(marked.every((n, k) =>
+            n.motifRole === resolveMotifRoleForSection(section.id) &&
+            n.midiNote === group[k % size]!.midiNote
+          )).toBe(true);
+          expect(group[size]?.motifRole).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  it('varies pitches and rhythm across seeds without looping four notes or jumping registers', () => {
+    const pitches = new Set<string>();
+    const rhythms = new Set<string>();
+    const shapes = new Set<string>();
+    let leaps = 0, loops = 0, count = 0;
+    for (let i = 0; i < 32; i++) {
+      const song = generateSong({ genre, seed: 'audit-' + i, lengthMs: 120_000 });
+      const lead = song.notes.filter(n => n.role === 'lead');
+      const notes = lead.map(n => n.midiNote);
+      shapes.add(lead.filter(n => n.motifRole === 'full').slice(0, 4).map(n => n.midiNote).join());
+      pitches.add(notes.slice(0, 32).join());
+      rhythms.add(lead.slice(0, 8).map(n => n.startMs).join());
+      for (let j = 1; j < notes.length; j++) {
+        count++;
+        if (Math.abs(notes[j]! - notes[j - 1]!) > 7) leaps++;
+        if (j >= 7 && notes.slice(j - 7, j - 3).every((v, k) => notes[j - 3 + k] === v)) loops++;
+      }
+    }
+    expect(shapes.size).toBeGreaterThanOrEqual(4);
+    expect(pitches.size).toBeGreaterThan(24);
+    expect(rhythms.size).toBeGreaterThan(12);
+    expect(leaps / count).toBeLessThan(0.15);
+    expect(loops / count).toBeLessThan(0.05);
   });
 });

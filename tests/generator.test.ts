@@ -55,3 +55,32 @@ describe('generator', () => {
     expect(() => generateSong({ seed: 1, genre: 'polka' })).toThrow(/Unknown genre/);
   });
 });
+
+it('sustains the accompaniment under the lead, with a downbeat drum and an exact ending', () => {
+  for (const genre of listGenreIds()) {
+    for (const lengthMs of [1_000, 30_000, 120_000, undefined]) {
+      const song = generateSong({ genre, seed: 'midi-forge-demo', lengthMs });
+      const ends = song.notes.map(n => n.startMs + n.durationMs);
+      expect(Math.max(...ends)).toBe(song.durationMs);
+      expect(song.notes.every((n, i) => n.durationMs > 0 && n.startMs >= (song.notes[i - 1]?.startMs ?? 0))).toBe(true);
+      if (lengthMs === 1_000) continue;
+      const opening = song.notes.filter(n => n.startMs === 0).map(n => n.role);
+      expect(opening).toEqual(expect.arrayContaining(['lead', 'bass', 'percussion']));
+      const bass = song.notes.filter(n => n.role === 'bass');
+      expect(song.phraseCount).toBe(Math.ceil(bass.length / 16));
+      expect(bass[0]!.midiNote).toBe(song.rootMidiNote - 24);
+      expect(bass.at(-1)!.midiNote).toBe(song.rootMidiNote - 24);
+    }
+  }
+});
+
+it('rejects non-finite durations', () => {
+  for (const lengthMs of [Infinity, NaN]) {
+    expect(() => generateSong({ genre: '80s', seed: 1, lengthMs })).toThrow(/finite/);
+  }
+});
+
+it('skips a final harmony attack when only milliseconds remain', () => {
+  const song = generateSong({ genre: 'lounge-jazz', seed: 'sample-16', mood: 'tense' });
+  expect(song.notes.filter(n => n.role === 'harmony').every(n => n.durationMs >= 60)).toBe(true);
+});

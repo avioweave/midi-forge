@@ -27,14 +27,25 @@
   a { color: #80b3ff; }
 
   /* Section/motif timeline */
-  #timeline { display: flex; width: 100%; height: 3.2rem; border-radius: 8px; overflow: hidden; border: 1px solid #2a2d36; }
-  .tl-section { display: flex; flex-direction: column; justify-content: center; align-items: center; font-size: 0.72rem; line-height: 1.15; color: white; border-right: 1px solid rgba(0,0,0,0.35); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 2px; }
-  .tl-section:last-child { border-right: none; }
+  #timeline { display: flex; width: 100%; height: 3.2rem; border-radius: 8px; overflow: hidden; outline: 1px solid #2a2d36; }
+  .tl-section { container-type: inline-size; flex: none; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; align-items: center; font-size: 0.72rem; line-height: 1.15; color: white; box-shadow: inset -1px 0 rgba(0,0,0,0.35); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0; }
+  .tl-section .short { display: none; }
+  @container (max-width: 84px) {
+    .tl-section .role { display: none; }
+  }
+  @container (max-width: 60px) {
+    .tl-section .long { display: none; }
+    .tl-section .short { display: block; }
+  }
+  #motif-notes { height: 0.65rem; margin-top: 0.3rem; position: relative; background: #0c0d11; }
+  #motif-notes span { position: absolute; height: 100%; }
+  #song-summary, #log { overflow-wrap: anywhere; }
+  #now-playing { min-height: 1.5em; margin: 0.5rem 0; font-weight: 600; }
   .tl-section .role { font-weight: 700; }
   .role-full { background: #1565c0; }
   .role-variation { background: #6a1b9a; }
-  .role-fragment-early { background: #ef6c00; }
-  .role-fragment-late { background: #ef6c00; opacity: 0.85; }
+  .role-fragment-early { background: #b54b00; }
+  .role-fragment-late { background: #b54b00; opacity: 0.85; }
   .role-none { background: #37474f; }
   .tl-playhead { position: relative; height: 4px; border-radius: 2px; background: #2a2d36; margin-top: 0.4rem; overflow: hidden; }
   .tl-playhead-fill { height: 100%; width: 0%; background: #80b3ff; }
@@ -45,12 +56,8 @@
 <body>
   <h1>AvioWeave MIDI Forge — live demo</h1>
   <p class="sub">
-    Real generator (<code>src/generator.ts</code>'s <code>generateSong()</code>) driven by a seed and
-    one of the three genre presets, played back through a tiny zero-dependency Web Audio oscillator
-    synth written just for this page. The timeline below shows the generated song's seven sections
-    (Intro / A / A' / B / Variation / Return / Outro) and which of them restate the lead motif in full,
-    transpose it (A'), or only fragment it — the melodic-fidelity work from the real motif/contour
-    engine (<code>src/music/motif.ts</code>, <code>src/music/motif-application.ts</code>).
+    Choose a seed and genre to hear a repeatable instrumental. This browser preview uses a
+    simple Web Audio synth. Download the MIDI to hear the General MIDI instruments in your player.
   </p>
 
   <section>
@@ -76,19 +83,22 @@
   <section>
     <h2>2. Song structure &amp; motif reuse</h2>
     <p class="legend" id="song-summary">Generate a song to see its section timeline.</p>
+    <p class="legend">Intro / A / A' / B / Variation / Return / Outro. The small bars below the sections mark individual motif notes.</p>
     <div id="timeline"></div>
+    <div id="motif-notes" aria-hidden="true"></div>
     <div class="tl-playhead"><div class="tl-playhead-fill" id="playhead-fill"></div></div>
+    <p id="now-playing"></p>
     <div class="legend-swatches">
       <span><span class="dot" style="background:#1565c0"></span>full motif statement</span>
       <span><span class="dot" style="background:#6a1b9a"></span>chord-aware variation (A')</span>
-      <span><span class="dot" style="background:#ef6c00"></span>motif fragment</span>
+      <span><span class="dot" style="background:#b54b00"></span>B uses the first 3 notes of A, Variation the last 3 of A'</span>
       <span><span class="dot" style="background:#37474f"></span>no motif (contour walk)</span>
     </div>
   </section>
 
   <section>
     <div class="row">
-      <h2 style="margin:0;">Live log (proves generation + real scheduling, no silent drops)</h2>
+      <h2 style="margin:0;">Playback log</h2>
     </div>
     <pre id="log"></pre>
   </section>

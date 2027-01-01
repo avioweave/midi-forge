@@ -1,3 +1,4 @@
+import { resolveChordTimeline } from '../src/music/chord-timeline.ts';
 import { describe, expect, it } from 'vitest';
 import { resolveChordProgression, CHORD_PROGRESSION_PROFILES, describeChordQuality } from '../src/music/chord-progression.ts';
 import { resolveHarmonicPlanEntryAtStep } from '../src/music/harmonic-plan.ts';
@@ -26,4 +27,12 @@ describe('music/harmonic-plan', () => {
     expect(entryA).toEqual(entryB);
     expect(entryA.endStepIndex).toBeGreaterThan(entryA.startStepIndex);
   });
+});
+
+it('keeps different progression preferences separate in the timeline cache', () => {
+  const options = { genreId: '80s', themeStepCount: 8, seed: deriveSeed('same') };
+  for (const profile of CHORD_PROGRESSION_PROFILES) {
+    const timeline = resolveChordTimeline({ ...options, preferredProfileIds: [profile.id] });
+    expect(timeline.slice(0, 4).map(chord => chord.degreeIndex)).toEqual(profile.degrees);
+  }
 });

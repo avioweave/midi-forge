@@ -6,11 +6,14 @@
   "license": "MIT",
   "scripts": {
     "test": "vitest run",
+    "test:demo": "node tests/demo.mjs",
     "typecheck": "tsc --noEmit",
     "build:demo": "esbuild docs-src/main.ts --bundle --outfile=docs/bundle.js --format=esm --target=es2020 --sourcemap"
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
+    "midi-file": "1.2.4",
+    "playwright": "^1.66.1",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
   }

@@ -1,30 +1,14 @@
-/**
- * Demo page logic for `docs/index.html`, bundled by esbuild into
- * `docs/bundle.js` (see `package.json`'s `build:demo` script). Every
- * import here comes straight from this package's own `src/` — the same
- * real public API (`generateSong`, `songToMidiBytes`) npm consumers get,
- * plus the motif-application module's section/role metadata so the
- * timeline below is driven by the generator's actual decisions, not a
- * hand-maintained copy of them.
- *
- * This page proves three things:
- *  1. `generateSong()` produces a real, deterministic song for a given
- *     seed + genre.
- *  2. The song's notes actually play, through a small oscillator synth
- *     written just for this page (midi-forge ships no audio engine of
- *     its own — this is demo-only code, not part of the package API).
- *  3. The song's seven sections (Intro/A/A'/B/Variation/Return/Outro)
- *     carry the motif reuse the real motif engine produces: A/Return/
- *     Outro restate the lead motif in full, A' transposes it, B and
- *     Variation only fragment it.
- */
+/** Browser-only preview of the same song used for MIDI download. */
 import { generateSong, type GeneratedSong, type GeneratedNote } from '../src/generator.ts';
 import { songToMidiBytes } from '../src/midi-export.ts';
 import { resolveMotifRoleForSection, type MotifSectionRole } from '../src/music/motif-application.ts';
 import type { GenreId } from '../src/genres.ts';
 
 let audioContext: AudioContext | null = null;
-let activeNodes: { stop: () => void }[] = [];
+let activeNodes: AudioScheduledSourceNode[] = [];
+let master: GainNode | null = null;
+let generation = 0;
+let noise: AudioBuffer | null = null;
 let playbackStartedAt = 0;
 let playbackDurationMs = 0;
 let playheadRaf = 0;
@@ -49,63 +33,68 @@ function midiNoteToFrequencyHz(midiNote: number): number {
   return 440 * Math.pow(2, (midiNote - 69) / 12);
 }
 
-function waveformForRole(role: GeneratedNote['role']): OscillatorType {
-  switch (role) {
-    case 'lead':
-      return 'sawtooth';
-    case 'harmony':
-      return 'triangle';
-    case 'bass':
-      return 'sine';
-    case 'percussion':
-    default:
-      return 'square';
+// A short noise burst for snares and hats, a falling pitch for kicks.
+// Treating GM drum keys as square-wave pitches added a competing melody.
+function drumSource(ctx: AudioContext, note: GeneratedNote, start: number): AudioScheduledSourceNode {
+  if ([35, 36, 41].includes(note.midiNote)) {
+    const kick = ctx.createOscillator();
+    kick.frequency.setValueAtTime(145, start);
+    kick.frequency.exponentialRampToValueAtTime(48, start + 0.09);
+    return kick;
   }
+  if (!noise) {
+    noise = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.15), ctx.sampleRate);
+    const data = noise.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
+  const source = ctx.createBufferSource();
+  source.buffer = noise;
+  return source;
 }
 
-/**
- * Tiny zero-dependency oscillator synth. Not part of midi-forge's public
- * API — this exists only to make the demo page audible, same
- * zero-dependency spirit as avioweave/midi-player's own oscillator
- * fallback, written fresh here rather than importing that package (this
- * demo has no dependency on midi-player at all).
- */
-function scheduleNoteOscillator(ctx: AudioContext, master: GainNode, note: GeneratedNote, baseTime: number): { stop: () => void } {
-  const osc = ctx.createOscillator();
+function scheduleNote(ctx: AudioContext, output: GainNode, note: GeneratedNote, baseTime: number) {
+  const start = baseTime + note.startMs / 1000;
+  const drum = note.role === 'percussion';
+  const duration = Math.min(note.durationMs / 1000, drum ? 0.15 : Infinity);
+  let source: AudioScheduledSourceNode;
+  if (drum) {
+    source = drumSource(ctx, note, start);
+  } else {
+    const osc = ctx.createOscillator();
+    osc.type = note.role === 'bass' ? 'sine' : note.role === 'harmony' ? 'triangle'
+      : note.programNumber === 81 ? 'sawtooth' : note.programNumber === 80 ? 'square' : 'triangle';
+    osc.frequency.value = midiNoteToFrequencyHz(note.midiNote);
+    source = osc;
+  }
   const gain = ctx.createGain();
-  osc.type = waveformForRole(note.role);
-  const frequencyHz = note.role === 'percussion'
-    ? 90 + (note.midiNote % 24) * 12 // percussion isn't pitched melodically; spread hits across a low thump->click range
-    : midiNoteToFrequencyHz(note.midiNote);
-  osc.frequency.value = frequencyHz;
-
-  const startSeconds = baseTime + note.startMs / 1000;
-  const durationSeconds = Math.max(0.03, note.durationMs / 1000);
-  const peakGain = Math.min(1, note.velocity / 127) * (note.role === 'percussion' ? 0.5 : 0.28);
-
-  gain.gain.setValueAtTime(0, startSeconds);
-  gain.gain.linearRampToValueAtTime(peakGain, startSeconds + Math.min(0.015, durationSeconds / 4));
-  gain.gain.linearRampToValueAtTime(0, startSeconds + durationSeconds);
-
-  osc.connect(gain);
-  gain.connect(master);
-  osc.start(startSeconds);
-  osc.stop(startSeconds + durationSeconds + 0.02);
-
-  return { stop: () => { try { osc.stop(ctx.currentTime); } catch { /* already stopped */ } } };
+  const peak = (note.velocity / 127) * (drum ? 0.24 : 0.22);
+  gain.gain.setValueAtTime(0, start);
+  gain.gain.linearRampToValueAtTime(peak, start + Math.min(drum ? 0.003 : 0.015, duration / 4));
+  gain.gain.linearRampToValueAtTime(0, start + duration);
+  source.connect(gain);
+  gain.connect(output);
+  source.start(start);
+  source.stop(start + duration);
+  return source;
 }
 
-function stopPlayback(): void {
-  for (const node of activeNodes) {
-    node.stop();
-  }
+function releaseAudio(): void {
+  for (const node of activeNodes) node.stop();
   activeNodes = [];
+  master?.disconnect();
+  master = null;
+}
+
+function stopPlayback(logStop = true): void {
+  generation++;
+  releaseAudio();
+  document.getElementById('now-playing')!.textContent = '';
   if (playheadRaf) {
     cancelAnimationFrame(playheadRaf);
     playheadRaf = 0;
   }
   setPlayheadFraction(0);
-  log('Playback stopped.');
+  if (logStop) log('Playback stopped.');
 }
 
 function setPlayheadFraction(fraction: number): void {
@@ -117,10 +106,18 @@ function tickPlayhead(): void {
   if (!audioContext || playbackDurationMs <= 0) return;
   const elapsedMs = (audioContext.currentTime - playbackStartedAt) * 1000;
   setPlayheadFraction(elapsedMs / playbackDurationMs);
+  const status = document.getElementById('now-playing')!;
   if (elapsedMs < playbackDurationMs) {
+    const section = currentSong?.sections.find(s => elapsedMs >= s.startMs && elapsedMs < s.startMs + s.durationMs);
+    const note = currentSong?.notes.find(n => n.motifRole && elapsedMs >= n.startMs && elapsedMs < n.startMs + n.durationMs);
+    const label = section ? section.label + (note?.motifRole ? ' · ' + SECTION_ROLE_LABEL[note.motifRole] : '') : '';
+    if (label !== status.textContent) status.textContent = label;
     playheadRaf = requestAnimationFrame(tickPlayhead);
   } else {
     setPlayheadFraction(1);
+    playheadRaf = 0;
+    releaseAudio();
+    status.textContent = 'Playback finished.';
   }
 }
 
@@ -134,15 +131,25 @@ const SECTION_ROLE_CLASS: Record<MotifSectionRole, string> = {
 
 const SECTION_ROLE_LABEL: Record<MotifSectionRole, string> = {
   full: 'full motif',
-  variation: "A' variation",
-  'fragment-early': 'fragment',
-  'fragment-late': 'fragment',
-  none: 'contour only',
+  variation: "transposed",
+  'fragment-early': 'first 3',
+  'fragment-late': "last 3 of A'",
+  none: 'contour',
 };
 
 function renderTimeline(song: GeneratedSong): void {
   const timeline = document.getElementById('timeline') as HTMLDivElement;
-  timeline.innerHTML = '';
+  timeline.replaceChildren();
+  const markers = document.getElementById('motif-notes')!;
+  markers.replaceChildren();
+  for (const note of song.notes) {
+    if (!note.motifRole) continue;
+    const marker = document.createElement('span');
+    marker.className = SECTION_ROLE_CLASS[note.motifRole];
+    marker.style.left = (100 * note.startMs / song.durationMs) + '%';
+    marker.style.width = (100 * note.durationMs / song.durationMs) + '%';
+    markers.appendChild(marker);
+  }
   for (const section of song.sections) {
     const role = resolveMotifRoleForSection(section.id);
     const widthPercent = (section.durationMs / song.durationMs) * 100;
@@ -150,10 +157,12 @@ function renderTimeline(song: GeneratedSong): void {
     div.className = `tl-section ${SECTION_ROLE_CLASS[role]}`;
     div.style.width = `${widthPercent}%`;
     div.title = `${section.label}: ${SECTION_ROLE_LABEL[role]} (${Math.round(section.durationMs / 1000)}s)`;
+    div.setAttribute('aria-label', div.title);
+    const short = section.id === 'a-prime' ? "A'" : section.label[0];
     // Safe: section.label comes from the generator's own fixed section-id
     // labels ("Intro", "A", "A'", ...), SECTION_ROLE_LABEL is a local
     // constant map — neither is ever user-supplied text.
-    div.innerHTML = `<div>${section.label}</div><div class="role">${SECTION_ROLE_LABEL[role]}</div>`;
+    div.innerHTML = `<div class="long">${section.label}</div><div class="short">${short}</div><div class="role">${SECTION_ROLE_LABEL[role]}</div>`;
     timeline.appendChild(div);
   }
 
@@ -175,7 +184,8 @@ async function generateAndPlay(): Promise<void> {
   const seed = seedInput.value.trim() || 'midi-forge-demo';
   const genre = genreSelect.value as GenreId;
 
-  stopPlayback();
+  stopPlayback(false);
+  const request = generation;
 
   try {
     log(`Generating: seed="${seed}" genre="${genre}" ...`);
@@ -187,20 +197,23 @@ async function generateAndPlay(): Promise<void> {
 
     const ctx = getAudioContext();
     await ctx.resume();
-    const master = ctx.createGain();
+    if (request !== generation) return; // Stop or another request won during resume().
+    master = ctx.createGain();
     master.gain.value = 0.9;
     master.connect(ctx.destination);
 
     const baseTime = ctx.currentTime + 0.05;
     for (const note of song.notes) {
-      activeNodes.push(scheduleNoteOscillator(ctx, master, note, baseTime));
+      activeNodes.push(scheduleNote(ctx, master, note, baseTime));
     }
     playbackStartedAt = baseTime;
     playbackDurationMs = song.durationMs;
-    log(`  scheduled ${song.notes.length} oscillator voice(s) for playback.`);
+    log(`  scheduled ${song.notes.length} voice(s) for playback.`);
     playheadRaf = requestAnimationFrame(tickPlayhead);
     (window as any).__midiForgeDemoLastSong = song;
   } catch (error) {
+    if (request !== generation) return;
+    releaseAudio();
     log(`ERROR generating/playing song: ${(error as Error).message}`);
     console.error(error);
   }
@@ -209,7 +222,7 @@ async function generateAndPlay(): Promise<void> {
 function downloadMidi(): void {
   if (!currentSong) return;
   const bytes = songToMidiBytes(currentSong);
-  const blob = new Blob([bytes], { type: 'audio/midi' });
+  const blob = new Blob([new Uint8Array(bytes)], { type: 'audio/midi' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

@@ -143,15 +143,6 @@ function resolvePhraseStep(options) {
   return (options.stepIndex % phraseStepCount + phraseStepCount) % phraseStepCount;
 }
 
-// src/music/rhythm-grid.ts
-function resolveRhythmicGridStep(options) {
-  const stepDurationMultiplier = options.theme.rhythmPattern[options.stepIndex % options.theme.rhythmPattern.length] ?? 1;
-  return {
-    stepDurationMultiplier,
-    stepDurationMs: options.theme.noteDurationMs * stepDurationMultiplier / Math.max(0.01, options.tempoMultiplier)
-  };
-}
-
 // src/music/chord-progression.ts
 var PROGRESSION_SEED = registerHashLabel("midi-forge-progression");
 var CHORD_PROGRESSION_PROFILES = [
@@ -187,7 +178,8 @@ function resolveChordTimeline(options) {
     options.genreId,
     normalizedThemeStepCount,
     options.seed.a,
-    options.seed.b
+    options.seed.b,
+    options.preferredProfileIds?.join(",") ?? "*"
   ].join(":");
   const cached = chordTimelineCache.get(cacheKey);
   if (cached) {
@@ -230,6 +222,15 @@ function isDominantLikeAnswerSetupEntry(options) {
     themeStepCount: options.themeStepCount,
     stepIndex: options.startStepIndex
   }) !== "answer";
+}
+
+// src/music/rhythm-grid.ts
+function resolveRhythmicGridStep(options) {
+  const stepDurationMultiplier = options.theme.rhythmPattern[options.stepIndex % options.theme.rhythmPattern.length] ?? 1;
+  return {
+    stepDurationMultiplier,
+    stepDurationMs: options.theme.noteDurationMs * stepDurationMultiplier / Math.max(0.01, options.tempoMultiplier)
+  };
 }
 
 // src/music/harmonic-plan.ts
@@ -437,18 +438,19 @@ function resolvePercussionPattern(options) {
 }
 function addGhostHit(pattern, options) {
   if (options.cadence !== "neutral") return pattern;
-  if (options.stepIndex % 4 !== 3 || options.phraseStep % 8 !== 5) return pattern;
+  if (options.phraseStep % 8 !== 4) return pattern;
   const signal = hash2DWithSeed(
     GHOST_NOTE_SEED,
     options.seed.a + options.stepIndex * 19,
     options.seed.b + options.phraseStep * 29
   );
+  if (signal < 0.5) return pattern;
   return [...pattern, hit("texture", -7, signal > 0.74 ? 0.88 : 0.12, 0.08, 1.2, { ghost: true })].sort(
     (left, right) => left.offsetRatio - right.offsetRatio
   );
 }
 function addCymbalSwell(pattern, options) {
-  if (options.cadence !== "question" || options.phraseStep % 8 !== 7) return pattern;
+  if (options.cadence !== "question" || options.phraseStep % 8 !== 4) return pattern;
   return [...pattern, hit("accent", 5, 0.88, 0.28, 0.92, { cymbalSwell: true })].sort(
     (left, right) => left.offsetRatio - right.offsetRatio
   );
@@ -874,18 +876,18 @@ function resolveMotifDegreesForSection(options) {
   if (options.leadMotif.length === 0) {
     return [];
   }
+  const shift = mod(options.variationTranspositionDegree, options.scaleLength);
+  const transpose = (degree) => degree + (shift > options.scaleLength / 2 ? shift - options.scaleLength : shift);
   const role = resolveMotifRoleForSection(options.sectionId);
   switch (role) {
     case "full":
       return options.leadMotif;
     case "variation":
-      return options.leadMotif.map(
-        (degree) => mod(degree + options.variationTranspositionDegree, options.scaleLength)
-      );
+      return options.leadMotif.map(transpose);
     case "fragment-early":
       return options.leadMotif.slice(0, Math.min(3, options.leadMotif.length));
     case "fragment-late":
-      return options.leadMotif.slice(Math.max(0, options.leadMotif.length - 3)).map((degree) => mod(degree + options.variationTranspositionDegree, options.scaleLength));
+      return options.leadMotif.slice(Math.max(0, options.leadMotif.length - 3)).map(transpose);
     default:
       return [];
   }
@@ -929,9 +931,8 @@ function mod(value, divisor) {
 }
 
 // src/generator.ts
-var MOOD_SEED = registerHashLabel("midi-forge-mood-tempo");
+var RHYTHM_SEED = registerHashLabel("midi-forge-lead-rhythm");
 var EMBELLISH_SEED = registerHashLabel("midi-forge-melody-embellish");
-var OCTAVE_BOOST_SEED = registerHashLabel("midi-forge-octave-boost");
 var DURATION_SEED = registerHashLabel("midi-forge-song-duration");
 var MOOD_TEMPO_MULTIPLIER = {
   bright: 1.04,
@@ -946,15 +947,9 @@ var MOOD_VOLUME_MULTIPLIER = {
 function roundToNearestThousand(value) {
   return Math.max(1e3, Math.round(value / 1e3) * 1e3);
 }
-function selectInstrumentRole(stepIndex) {
-  const phase = (stepIndex % 8 + 8) % 8;
-  if (phase === 0 || phase === 4) return "bass";
-  if (phase === 1 || phase === 5) return "harmony";
-  if (phase === 2 || phase === 6) return "lead";
-  return "percussion";
-}
 function resolveSongDurationMs(preset, seed, override) {
   if (override !== void 0) {
+    if (!Number.isFinite(override)) throw new RangeError("lengthMs must be finite");
     return roundToNearestThousand(override);
   }
   const signal = hash2DWithSeed(
@@ -965,29 +960,41 @@ function resolveSongDurationMs(preset, seed, override) {
   const value = preset.minDurationMs + (preset.maxDurationMs - preset.minDurationMs) * signal;
   return roundToNearestThousand(value);
 }
-function buildSections(durationMs) {
-  const introMs = Math.round(durationMs * 0.08);
-  const outroMs = Math.round(durationMs * 0.07);
-  const returnMs = Math.round(durationMs * 0.07);
-  const bodyMs = durationMs - introMs - outroMs - returnMs;
-  const aMs = Math.round(bodyMs * 0.25);
-  const aPrimeMs = Math.round(bodyMs * 0.25);
-  const bMs = Math.round(bodyMs * 0.25);
-  const variationMs = bodyMs - aMs - aPrimeMs - bMs;
+function buildSections(durationMs, statementMs) {
+  const layout = [
+    ["intro", "Intro", 0.08],
+    ["a", "A", 0.275],
+    ["a-prime", "A'", 0.47],
+    ["b", "B", 0.665],
+    ["variation", "Variation", 0.86],
+    ["return", "Return", 0.93],
+    ["outro", "Outro", 1]
+  ];
+  const cycles = Math.floor(durationMs / statementMs);
   let cursor = 0;
-  const sections = [];
-  const push = (id, label, length) => {
-    sections.push({ id, label, startMs: cursor, durationMs: length });
-    cursor += length;
-  };
-  push("intro", "Intro", introMs);
-  push("a", "A", aMs);
-  push("a-prime", "A'", aPrimeMs);
-  push("b", "B", bMs);
-  push("variation", "Variation", variationMs);
-  push("return", "Return", returnMs);
-  push("outro", "Outro", outroMs);
-  return sections;
+  let cycle = 0;
+  return layout.map(([id, label, endFraction], index) => {
+    const startMs = cursor;
+    const remaining = layout.length - index - 1;
+    const target = durationMs * endFraction;
+    if (cycles >= layout.length && remaining > 0) {
+      cycle = Math.min(cycles - remaining, Math.max(cycle + 1, Math.round(target / statementMs)));
+      cursor = Math.round(cycle * statementMs);
+    } else {
+      cursor = Math.round(target);
+    }
+    return { id, label, startMs, durationMs: cursor - startMs };
+  });
+}
+function answerDegree(target, previous, root, scaleLength, downbeat) {
+  const nearby = previous + Math.max(-2, Math.min(2, target - previous));
+  if (!downbeat) return nearby;
+  const tones = [root, root + 2, root + 4].map(
+    (degree) => degree + Math.round((nearby - degree) / scaleLength) * scaleLength
+  );
+  return tones.reduce(
+    (best, tone) => Math.abs(tone - nearby) < Math.abs(best - nearby) ? tone : best
+  );
 }
 function generateSong(options) {
   const seed = deriveSeed(options.seed);
@@ -1005,117 +1012,132 @@ function generateSong(options) {
     scale,
     stepPattern: preset.stepPattern
   };
-  const rhythmTheme = { noteDurationMs: 6e4 / preset.tempoBpm, rhythmPattern: preset.rhythmPattern };
-  const sections = buildSections(durationMs);
+  const rhythmTheme = { noteDurationMs: 6e4 / tempoBpm, rhythmPattern: preset.rhythmPattern };
+  const chordSteps = CHORD_TIMELINE_SPAN_STEPS;
+  const cycleSteps = 2 * chordSteps;
+  const grid = [0];
+  for (let stepIndex = 0; stepIndex < cycleSteps || grid[stepIndex] < durationMs; stepIndex++) {
+    const step = resolveRhythmicGridStep({ theme: rhythmTheme, stepIndex, tempoMultiplier: 1 });
+    grid.push(grid[stepIndex] + step.stepDurationMs);
+  }
+  const sections = buildSections(durationMs, grid[cycleSteps]);
   const leadMotif = resolveLeadMotif({ genreId: preset.id, seed });
   const harmonicPlan = resolveHarmonicPlan(harmonicTheme, seed);
   const variationTranspositionDegree = resolveMotifTranspositionDegree(harmonicPlan, scale.length);
+  const leadNotesPerHalfPhrase = resolvePhraseStepCount(preset.stepPattern.length) / chordSteps;
+  const treatments = new Map(sections.map(({ id }) => [id, {
+    role: resolveMotifRoleForSection(id),
+    degrees: resolveMotifDegreesForSection({
+      sectionId: id,
+      leadMotif,
+      variationTranspositionDegree,
+      scaleLength: scale.length
+    })
+  }]));
   const notes = [];
-  let elapsedMs = 0;
-  let stepIndex = 0;
+  let previousDegree = 0;
+  let sectionLeadIndex = 0;
+  let lastSectionId;
   let phraseCount = 0;
-  let lastPhraseStep = -1;
-  let leadMotifIndexInPhrase = 0;
-  let lastSectionId = null;
-  while (elapsedMs < durationMs) {
-    const rhythmStep = resolveRhythmicGridStep({
-      theme: rhythmTheme,
-      stepIndex,
-      tempoMultiplier
-    });
-    const phraseStep = resolvePhraseStep({
-      themeStepCount: preset.stepPattern.length,
-      stepIndex
-    });
-    if (phraseStep < lastPhraseStep) {
-      phraseCount += 1;
-      leadMotifIndexInPhrase = 0;
+  const rhythm = [0, 1, 2, 3].map(
+    (index) => 1 + Math.floor(hash2DWithSeed(RHYTHM_SEED, seed.a + index, seed.b) * (chordSteps - 1))
+  );
+  const pitch = (degreeIndex) => resolveScaleDegreeMidiNote({ scaleMap, degreeIndex });
+  const timeAt = (step) => Math.min(durationMs, Math.round(grid[step] ?? durationMs));
+  for (let stepIndex = 0; timeAt(stepIndex) < durationMs; stepIndex += chordSteps) {
+    const startMs = timeAt(stepIndex);
+    const boundary = timeAt(stepIndex + chordSteps);
+    const endMs = durationMs - boundary < rhythmTheme.noteDurationMs ? durationMs : boundary;
+    const chordMs = endMs - startMs;
+    const position = { themeStepCount: preset.stepPattern.length, stepIndex };
+    const phraseStep = resolvePhraseStep(position);
+    if (phraseStep === 0) phraseCount++;
+    const cadence = resolvePhraseCadence(position);
+    const entry = resolveHarmonicPlanEntryAtStep(harmonicTheme, stepIndex, seed);
+    const finalChord = endMs === durationMs;
+    const root = finalChord ? 0 : entry.degreeIndex;
+    for (const role of ["bass", "harmony"]) {
+      const onset = role === "bass" ? startMs : timeAt(stepIndex + 1);
+      if (endMs - onset < 60) continue;
+      notes.push({
+        role,
+        midiNote: clampMidiNote(role === "bass" ? pitch(root) - 24 : pitch(root + 2) - 12),
+        velocity: resolveVelocity({ role, cadence, volumeMultiplier }),
+        startMs: onset,
+        durationMs: Math.max(1, Math.round((endMs - onset) * (finalChord ? 1 : 0.8))),
+        programNumber: resolveProgramNumber(preset, role)
+      });
     }
-    lastPhraseStep = phraseStep;
-    const cadence = resolvePhraseCadence({
-      themeStepCount: preset.stepPattern.length,
-      stepIndex
-    });
-    const harmonicEntry = resolveHarmonicPlanEntryAtStep(harmonicTheme, stepIndex, seed);
-    const role = selectInstrumentRole(stepIndex);
-    const startMs = Math.round(elapsedMs);
-    const sectionId = resolveSectionIdAtMs(sections, startMs);
-    if (sectionId !== lastSectionId) {
-      leadMotifIndexInPhrase = 0;
-      lastSectionId = sectionId;
-    }
-    if (role === "percussion") {
-      const hitCount = createPercussionNotes({
+    if (!finalChord) {
+      const hits = createPercussionNotes({
         grooveDensity: preset.grooveDensity,
         stepIndex,
         phraseStep,
         cadence,
-        chordChange: harmonicEntry.startStepIndex === stepIndex,
+        chordChange: phraseStep === 0 || harmonicPlan[phraseStep / chordSteps - 1]?.degreeIndex !== root,
         startMs,
-        stepDurationMs: rhythmStep.stepDurationMs,
+        stepDurationMs: chordMs,
         rootMidiNote,
         baseInstrumentId: `${preset.id}:percussion`,
         baseVolume: 0.55 * volumeMultiplier,
         seed
       });
-      for (const hitNote of hitCount) {
-        notes.push(toGeneratedNote(hitNote));
-      }
-    } else {
-      let isMotifNote = false;
-      let isMotifSectionFiller = false;
-      let motifDegrees = [];
-      if (role === "lead") {
-        motifDegrees = resolveMotifDegreesForSection({
-          sectionId,
-          leadMotif,
-          variationTranspositionDegree,
-          scaleLength: scale.length
+      for (const hit2 of hits) {
+        notes.push({
+          role: "percussion",
+          midiNote: hit2.midiNote,
+          velocity: hit2.velocity,
+          startMs: hit2.startMs,
+          durationMs: Math.min(hit2.durationMs, endMs - hit2.startMs),
+          programNumber: null
         });
-        if (leadMotifIndexInPhrase < motifDegrees.length) {
-          isMotifNote = true;
-        } else if (motifDegrees.length > 0) {
-          isMotifSectionFiller = true;
-        }
       }
-      const degreeOffset = resolveMelodyDegreeOffset({
-        preset,
-        role,
-        stepIndex,
-        harmonicDegreeIndex: harmonicEntry.degreeIndex,
-        seed,
-        scaleLength: scale.length,
-        motifDegrees,
-        leadMotifIndexInPhrase
-      });
-      if (role === "lead" && isMotifNote) {
-        leadMotifIndexInPhrase += 1;
-      }
-      const midiNote = clampMidiNote(
-        resolveScaleDegreeMidiNote({ scaleMap, degreeIndex: degreeOffset }) + roleOctaveShift(role) + resolveOctaveBoost({ role, cadence, seed, stepIndex, isMotifNote })
-      );
-      const velocity = resolveVelocity({
-        role,
-        cadence,
-        volumeMultiplier,
-        isMotifNote,
-        isMotifSectionFiller
-      });
-      const durationMs2 = Math.round(
-        rhythmStep.stepDurationMs * roleDurationRatio(role)
-      );
-      notes.push({
-        role,
-        midiNote,
-        velocity,
-        startMs,
-        durationMs: Math.max(60, durationMs2),
-        programNumber: resolveProgramNumber(preset, role)
-      });
     }
-    elapsedMs += rhythmStep.stepDurationMs;
-    stepIndex += 1;
+    const cycleEnd = grid[stepIndex - stepIndex % cycleSteps + cycleSteps];
+    const completeCycle = cycleEnd !== void 0 && Math.round(cycleEnd) <= durationMs;
+    const section = resolveSectionIdAtMs(sections, startMs);
+    const rhythmIndex = section !== lastSectionId ? 0 : Math.floor(sectionLeadIndex / 2) % rhythm.length;
+    const second = stepIndex + rhythm[rhythmIndex];
+    for (const step of [stepIndex, second]) {
+      const onset = timeAt(step);
+      if (onset >= endMs) continue;
+      const sectionId = resolveSectionIdAtMs(sections, onset);
+      if (sectionId !== lastSectionId) {
+        lastSectionId = sectionId;
+        sectionLeadIndex = 0;
+      }
+      const { role, degrees } = treatments.get(sectionId);
+      const index = sectionLeadIndex % leadNotesPerHalfPhrase;
+      const motifDegree = completeCycle ? degrees[index] : void 0;
+      const downbeat = step === stepIndex;
+      const contour = preset.stepPattern[sectionLeadIndex % preset.stepPattern.length];
+      const signal = hash2DWithSeed(EMBELLISH_SEED, seed.a + step * 11, seed.b - step * 7);
+      const target = contour + (signal > 0.82 ? 1 : signal < 0.12 ? -1 : 0);
+      const degree = motifDegree ?? (finalChord ? 0 : answerDegree(target, previousDegree, root, scale.length, downbeat));
+      previousDegree = degree;
+      sectionLeadIndex++;
+      const resolveEnding = finalChord && motifDegree === void 0;
+      const next = downbeat && !resolveEnding ? timeAt(second) : endMs;
+      notes.push({
+        role: "lead",
+        midiNote: clampMidiNote(pitch(degree) + 12),
+        velocity: resolveVelocity({
+          role: "lead",
+          cadence,
+          volumeMultiplier,
+          isMotifNote: motifDegree !== void 0,
+          isMotifSectionFiller: role !== "none" && motifDegree === void 0
+        }),
+        startMs: onset,
+        durationMs: Math.max(1, Math.round((next - onset) * 0.85)),
+        programNumber: resolveProgramNumber(preset, "lead"),
+        ...motifDegree !== void 0 && role !== "none" ? { motifRole: role } : {}
+      });
+      if (resolveEnding) break;
+    }
+    if (finalChord) break;
   }
+  notes.sort((a, b) => a.startMs - b.startMs);
   return {
     seed,
     seedInput: options.seed,
@@ -1124,72 +1146,10 @@ function generateSong(options) {
     tempoBpm,
     durationMs,
     rootMidiNote,
-    phraseCount: Math.max(1, phraseCount),
+    phraseCount,
     sections,
     notes
   };
-}
-function toGeneratedNote(perc) {
-  return {
-    role: "percussion",
-    midiNote: perc.midiNote,
-    velocity: perc.velocity,
-    startMs: perc.startMs,
-    durationMs: perc.durationMs,
-    programNumber: null
-  };
-}
-function resolveMelodyDegreeOffset(options) {
-  const patternIndex = (options.stepIndex % options.preset.stepPattern.length + options.preset.stepPattern.length) % options.preset.stepPattern.length;
-  const contourDegree = options.preset.stepPattern[patternIndex] ?? 0;
-  if (options.role === "bass") {
-    return options.harmonicDegreeIndex - 7;
-  }
-  if (options.role === "harmony") {
-    return options.harmonicDegreeIndex + 2;
-  }
-  const motifDegree = options.motifDegrees[options.leadMotifIndexInPhrase];
-  if (motifDegree !== void 0) {
-    return motifDegree + options.scaleLength;
-  }
-  const embellishSignal = hash2DWithSeed(
-    EMBELLISH_SEED,
-    options.seed.a + options.stepIndex * 11,
-    options.seed.b - options.stepIndex * 7
-  );
-  const embellishment = embellishSignal > 0.82 ? 1 : embellishSignal < 0.12 ? -1 : 0;
-  return contourDegree + options.harmonicDegreeIndex + embellishment;
-}
-function resolveOctaveBoost(options) {
-  if (options.role !== "lead" || options.cadence !== "question" || options.isMotifNote) {
-    return 0;
-  }
-  const signal = hash2DWithSeed(
-    OCTAVE_BOOST_SEED,
-    options.seed.a + options.stepIndex,
-    options.seed.b
-  );
-  return signal > 0.92 ? 12 : 0;
-}
-function roleOctaveShift(role) {
-  switch (role) {
-    case "bass":
-      return -12;
-    case "harmony":
-      return -12;
-    default:
-      return 0;
-  }
-}
-function roleDurationRatio(role) {
-  switch (role) {
-    case "bass":
-      return 1.08;
-    case "harmony":
-      return 1.18;
-    default:
-      return 0.92;
-  }
 }
 function resolveVelocity(options) {
   const base = options.role === "lead" ? 100 : options.role === "bass" ? 92 : 78;
@@ -1286,8 +1246,8 @@ function songToMidiBytes(song) {
       events.push({ tick: 0, order: -1, bytes: [192 | channel, note.programNumber] });
       programsSetByRole.add(note.role);
     }
-    events.push({ tick: startTick, order: 0, bytes: [144 | channel, note.midiNote, note.velocity] });
-    events.push({ tick: Math.max(startTick + 1, endTick), order: 1, bytes: [128 | channel, note.midiNote, 0] });
+    events.push({ tick: startTick, order: 1, bytes: [144 | channel, note.midiNote, note.velocity] });
+    events.push({ tick: Math.max(startTick + 1, endTick), order: 0, bytes: [128 | channel, note.midiNote, 0] });
   }
   const tempoMicrosPerQuarter = Math.round(6e7 / song.tempoBpm);
   const tempoTrack = buildTrackChunk(
@@ -1328,6 +1288,9 @@ function songToMidiBytes(song) {
 // docs-src/main.ts
 var audioContext = null;
 var activeNodes = [];
+var master = null;
+var generation = 0;
+var noise = null;
 var playbackStartedAt = 0;
 var playbackDurationMs = 0;
 var playheadRaf = 0;
@@ -1347,53 +1310,62 @@ function getAudioContext() {
 function midiNoteToFrequencyHz(midiNote) {
   return 440 * Math.pow(2, (midiNote - 69) / 12);
 }
-function waveformForRole(role) {
-  switch (role) {
-    case "lead":
-      return "sawtooth";
-    case "harmony":
-      return "triangle";
-    case "bass":
-      return "sine";
-    case "percussion":
-    default:
-      return "square";
+function drumSource(ctx, note, start) {
+  if ([35, 36, 41].includes(note.midiNote)) {
+    const kick = ctx.createOscillator();
+    kick.frequency.setValueAtTime(145, start);
+    kick.frequency.exponentialRampToValueAtTime(48, start + 0.09);
+    return kick;
   }
+  if (!noise) {
+    noise = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * 0.15), ctx.sampleRate);
+    const data = noise.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+  }
+  const source = ctx.createBufferSource();
+  source.buffer = noise;
+  return source;
 }
-function scheduleNoteOscillator(ctx, master, note, baseTime) {
-  const osc = ctx.createOscillator();
+function scheduleNote(ctx, output, note, baseTime) {
+  const start = baseTime + note.startMs / 1e3;
+  const drum = note.role === "percussion";
+  const duration = Math.min(note.durationMs / 1e3, drum ? 0.15 : Infinity);
+  let source;
+  if (drum) {
+    source = drumSource(ctx, note, start);
+  } else {
+    const osc = ctx.createOscillator();
+    osc.type = note.role === "bass" ? "sine" : note.role === "harmony" ? "triangle" : note.programNumber === 81 ? "sawtooth" : note.programNumber === 80 ? "square" : "triangle";
+    osc.frequency.value = midiNoteToFrequencyHz(note.midiNote);
+    source = osc;
+  }
   const gain = ctx.createGain();
-  osc.type = waveformForRole(note.role);
-  const frequencyHz = note.role === "percussion" ? 90 + note.midiNote % 24 * 12 : midiNoteToFrequencyHz(note.midiNote);
-  osc.frequency.value = frequencyHz;
-  const startSeconds = baseTime + note.startMs / 1e3;
-  const durationSeconds = Math.max(0.03, note.durationMs / 1e3);
-  const peakGain = Math.min(1, note.velocity / 127) * (note.role === "percussion" ? 0.5 : 0.28);
-  gain.gain.setValueAtTime(0, startSeconds);
-  gain.gain.linearRampToValueAtTime(peakGain, startSeconds + Math.min(0.015, durationSeconds / 4));
-  gain.gain.linearRampToValueAtTime(0, startSeconds + durationSeconds);
-  osc.connect(gain);
-  gain.connect(master);
-  osc.start(startSeconds);
-  osc.stop(startSeconds + durationSeconds + 0.02);
-  return { stop: () => {
-    try {
-      osc.stop(ctx.currentTime);
-    } catch {
-    }
-  } };
+  const peak = note.velocity / 127 * (drum ? 0.24 : 0.22);
+  gain.gain.setValueAtTime(0, start);
+  gain.gain.linearRampToValueAtTime(peak, start + Math.min(drum ? 3e-3 : 0.015, duration / 4));
+  gain.gain.linearRampToValueAtTime(0, start + duration);
+  source.connect(gain);
+  gain.connect(output);
+  source.start(start);
+  source.stop(start + duration);
+  return source;
 }
-function stopPlayback() {
-  for (const node of activeNodes) {
-    node.stop();
-  }
+function releaseAudio() {
+  for (const node of activeNodes) node.stop();
   activeNodes = [];
+  master?.disconnect();
+  master = null;
+}
+function stopPlayback(logStop = true) {
+  generation++;
+  releaseAudio();
+  document.getElementById("now-playing").textContent = "";
   if (playheadRaf) {
     cancelAnimationFrame(playheadRaf);
     playheadRaf = 0;
   }
   setPlayheadFraction(0);
-  log("Playback stopped.");
+  if (logStop) log("Playback stopped.");
 }
 function setPlayheadFraction(fraction) {
   const fill = document.getElementById("playhead-fill");
@@ -1403,10 +1375,18 @@ function tickPlayhead() {
   if (!audioContext || playbackDurationMs <= 0) return;
   const elapsedMs = (audioContext.currentTime - playbackStartedAt) * 1e3;
   setPlayheadFraction(elapsedMs / playbackDurationMs);
+  const status = document.getElementById("now-playing");
   if (elapsedMs < playbackDurationMs) {
+    const section = currentSong?.sections.find((s) => elapsedMs >= s.startMs && elapsedMs < s.startMs + s.durationMs);
+    const note = currentSong?.notes.find((n) => n.motifRole && elapsedMs >= n.startMs && elapsedMs < n.startMs + n.durationMs);
+    const label = section ? section.label + (note?.motifRole ? " \xB7 " + SECTION_ROLE_LABEL[note.motifRole] : "") : "";
+    if (label !== status.textContent) status.textContent = label;
     playheadRaf = requestAnimationFrame(tickPlayhead);
   } else {
     setPlayheadFraction(1);
+    playheadRaf = 0;
+    releaseAudio();
+    status.textContent = "Playback finished.";
   }
 }
 var SECTION_ROLE_CLASS = {
@@ -1418,14 +1398,24 @@ var SECTION_ROLE_CLASS = {
 };
 var SECTION_ROLE_LABEL = {
   full: "full motif",
-  variation: "A' variation",
-  "fragment-early": "fragment",
-  "fragment-late": "fragment",
-  none: "contour only"
+  variation: "transposed",
+  "fragment-early": "first 3",
+  "fragment-late": "last 3 of A'",
+  none: "contour"
 };
 function renderTimeline(song) {
   const timeline = document.getElementById("timeline");
-  timeline.innerHTML = "";
+  timeline.replaceChildren();
+  const markers = document.getElementById("motif-notes");
+  markers.replaceChildren();
+  for (const note of song.notes) {
+    if (!note.motifRole) continue;
+    const marker = document.createElement("span");
+    marker.className = SECTION_ROLE_CLASS[note.motifRole];
+    marker.style.left = 100 * note.startMs / song.durationMs + "%";
+    marker.style.width = 100 * note.durationMs / song.durationMs + "%";
+    markers.appendChild(marker);
+  }
   for (const section of song.sections) {
     const role = resolveMotifRoleForSection(section.id);
     const widthPercent = section.durationMs / song.durationMs * 100;
@@ -1433,7 +1423,9 @@ function renderTimeline(song) {
     div.className = `tl-section ${SECTION_ROLE_CLASS[role]}`;
     div.style.width = `${widthPercent}%`;
     div.title = `${section.label}: ${SECTION_ROLE_LABEL[role]} (${Math.round(section.durationMs / 1e3)}s)`;
-    div.innerHTML = `<div>${section.label}</div><div class="role">${SECTION_ROLE_LABEL[role]}</div>`;
+    div.setAttribute("aria-label", div.title);
+    const short = section.id === "a-prime" ? "A'" : section.label[0];
+    div.innerHTML = `<div class="long">${section.label}</div><div class="short">${short}</div><div class="role">${SECTION_ROLE_LABEL[role]}</div>`;
     timeline.appendChild(div);
   }
   const summary = document.getElementById("song-summary");
@@ -1449,7 +1441,8 @@ async function generateAndPlay() {
   const downloadButton = document.getElementById("btn-download");
   const seed = seedInput.value.trim() || "midi-forge-demo";
   const genre = genreSelect.value;
-  stopPlayback();
+  stopPlayback(false);
+  const request = generation;
   try {
     log(`Generating: seed="${seed}" genre="${genre}" ...`);
     const song = generateSong({ seed, genre });
@@ -1459,19 +1452,22 @@ async function generateAndPlay() {
     downloadButton.disabled = false;
     const ctx = getAudioContext();
     await ctx.resume();
-    const master = ctx.createGain();
+    if (request !== generation) return;
+    master = ctx.createGain();
     master.gain.value = 0.9;
     master.connect(ctx.destination);
     const baseTime = ctx.currentTime + 0.05;
     for (const note of song.notes) {
-      activeNodes.push(scheduleNoteOscillator(ctx, master, note, baseTime));
+      activeNodes.push(scheduleNote(ctx, master, note, baseTime));
     }
     playbackStartedAt = baseTime;
     playbackDurationMs = song.durationMs;
-    log(`  scheduled ${song.notes.length} oscillator voice(s) for playback.`);
+    log(`  scheduled ${song.notes.length} voice(s) for playback.`);
     playheadRaf = requestAnimationFrame(tickPlayhead);
     window.__midiForgeDemoLastSong = song;
   } catch (error) {
+    if (request !== generation) return;
+    releaseAudio();
     log(`ERROR generating/playing song: ${error.message}`);
     console.error(error);
   }
@@ -1479,7 +1475,7 @@ async function generateAndPlay() {
 function downloadMidi() {
   if (!currentSong) return;
   const bytes = songToMidiBytes(currentSong);
-  const blob = new Blob([bytes], { type: "audio/midi" });
+  const blob = new Blob([new Uint8Array(bytes)], { type: "audio/midi" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

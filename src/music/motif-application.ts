@@ -26,7 +26,7 @@
  *   a variable-density note array first and then spliced/pruned it in
  *   place (`stateLeadMotifInFirstASection`'s note-mutation pipeline) to
  *   make room for the motif. MIDI Forge's generator instead produces
- *   one note per fixed rhythm-grid step, so this module decides *which
+ *   lead notes on a fixed rhythm grid, so this module decides *which
  *   scale degree* a lead step should use (motif degree vs. the existing
  *   contour+chord-tone walk) rather than mutating an already-built note
  *   list. This is the single biggest judgment call in this file: ported
@@ -79,20 +79,23 @@ export function resolveMotifDegreesForSection(options: {
   if (options.leadMotif.length === 0) {
     return [];
   }
+  // Move the whole motif into the nearest register. Wrapping individual
+  // notes at the octave boundary reverses the direction of intervals.
+  const shift = mod(options.variationTranspositionDegree, options.scaleLength);
+  const transpose = (degree: number) =>
+    degree + (shift > options.scaleLength / 2 ? shift - options.scaleLength : shift);
   const role = resolveMotifRoleForSection(options.sectionId);
   switch (role) {
     case 'full':
       return options.leadMotif;
     case 'variation':
-      return options.leadMotif.map((degree) =>
-        mod(degree + options.variationTranspositionDegree, options.scaleLength)
-      );
+      return options.leadMotif.map(transpose);
     case 'fragment-early':
       return options.leadMotif.slice(0, Math.min(3, options.leadMotif.length));
     case 'fragment-late':
       return options.leadMotif
         .slice(Math.max(0, options.leadMotif.length - 3))
-        .map((degree) => mod(degree + options.variationTranspositionDegree, options.scaleLength));
+        .map(transpose);
     default:
       return [];
   }

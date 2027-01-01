@@ -109,8 +109,9 @@ export function songToMidiBytes(song: GeneratedSong): Uint8Array {
       events.push({ tick: 0, order: -1, bytes: [0xc0 | channel, note.programNumber] });
       programsSetByRole.add(note.role);
     }
-    events.push({ tick: startTick, order: 0, bytes: [0x90 | channel, note.midiNote, note.velocity] });
-    events.push({ tick: Math.max(startTick + 1, endTick), order: 1, bytes: [0x80 | channel, note.midiNote, 0] });
+    // Release before re-attacking the same key on a shared tick.
+    events.push({ tick: startTick, order: 1, bytes: [0x90 | channel, note.midiNote, note.velocity] });
+    events.push({ tick: Math.max(startTick + 1, endTick), order: 0, bytes: [0x80 | channel, note.midiNote, 0] });
   }
 
   const tempoMicrosPerQuarter = Math.round(60_000_000 / song.tempoBpm);
